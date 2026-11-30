@@ -1,0 +1,726 @@
+"""Translate a PDF with a local model and keep its layout.
+
+    modelfit translate brochure.pdf --to English
+
+Each paragraph's text is removed from the page (images, colours and lines stay)
+and its translation is written into the same box, with the same size, colour,
+weight and alignment, shrunk only when it would not fit.
+
+Needs PyMuPDF (`pip install pymupdf`) and an OpenAI-compatible chat server:
+llama-server started by `modelfit run` (default) or Ollama (--server
+http://127.0.0.1:11434 --model qwen3:8b).
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+try:
+    import pymupdf
+except ImportError:  # keep the rest of modelfit dependency-free
+    pymupdf = None
+
+BULLETS = "•›‣▪▸►-–·◦■□➢✓"
+LETTERS = re.compile(r"[^\W\d_]{2,}")
+SYSTEM_FONTS = {  # (condensed, serif, bold, italic) -> candidates
+    "sans": ["LiberationSans", "DejaVuSans", "NotoSans"],
+    "narrow": ["LiberationSansNarrow", "DejaVuSansCondensed"],
+    "serif": ["LiberationSerif", "DejaVuSerif", "NotoSerif"],
+}
+RTL_LANGS = ("arab", "عرب", "hebr", "farsi", "persian", "urdu")
+
+
+# ---------------------------------------------------------------- layout --
+
+class Para:
+    """One paragraph: consecutive lines of one block that share a style."""
+
+    def __init__(self, line, span):
+        self.lines = [line]
+        self.span = span          # dominant span: font, size, colour
+        self.rect = pymupdf.Rect(line["bbox"])
+        self.translation = None
+
+    @property
+    def text_rect(self):
+        """The paragraph's box without a leading bullet, which stays where it is:
+        the translation then wraps with the same hanging indent."""
+        r = pymupdf.Rect(self.rect)
+        first = self.lines[0]
+        if text_x0(first) > first["bbox"][0] + 0.5:      # the first line has a bullet
+            r.x0 = max(r.x0, text_x0(first))
+        return r
+
+    @property
+    def text(self):
+        out = ""
+        for i, ln in enumerate(self.lines):
+            spans = ln["spans"]
+            if i == 0:   # drop a leading bullet
+                spans = [sp for sp in spans if sp["bbox"][0] >= text_x0(ln)]
+            t = "".join(sp["text"] for sp in spans).strip()
+            if out.endswith("-") and t[:1].islower():
+                out = out[:-1] + t
+            else:
+                out = (out + " " + t).strip()
+        return re.sub(r"\s+", " ", out)
+
+    @property
+    def align(self):
+        if len(self.lines) < 2:
+            return "left"
+        x0 = [text_x0(self.lines[0])] + [ln["bbox"][0] for ln in self.lines[1:]]
+        x1 = [ln["bbox"][2] for ln in self.lines[:-1]]  # last line is short
+        mid = [(a + ln["bbox"][2]) / 2 for a, ln in zip(x0, self.lines)]
+        size = self.span["size"]
+        if max(x0) - min(x0) < size * 0.3:
+            return "justify" if len(x1) > 1 and max(x1) - min(x1) < size * 0.3 else "left"
+        if max(mid) - min(mid) < size * 0.4:
+            return "center"
+        if max(ln["bbox"][2] for ln in self.lines) - min(ln["bbox"][2] for ln in self.lines) < size * 0.3:
+            return "right"
+        return "left"
+
+    @property
+    def line_height(self):
+        if len(self.lines) < 2:
+            return 1.15
+        ys = [ln["spans"][0]["origin"][1] for ln in self.lines]
+        gaps = [b - a for a, b in zip(ys, ys[1:]) if b > a]
+        return max(0.9, min(2.0, (sum(gaps) / len(gaps)) / self.span["size"])) if gaps else 1.15
+
+
+def dominant(line):
+    return max(line["spans"], key=lambda s: len(s["text"].strip()) * s["size"])
+
+
+def style(span):
+    return (span["font"], round(span["size"]), span["color"])
+
+
+def paragraphs(page):
+    out = []
+    blocks = join_split_lines([b for b in page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]
+                               if b["type"] == 0])
+    edges = [(ln["bbox"][0], ln["bbox"][2]) for b in blocks for ln in b["lines"]]
+
+    marks = [sp["bbox"] for b in blocks for ln in b["lines"] for sp in ln["spans"]
+             if sp["text"].strip() and sp["text"].strip() in BULLETS]
+    for b in blocks:           # a bullet glyph just left of a line starts a new item
+        for ln in b["lines"]:
+            x0, y0, _, y1 = ln["bbox"]
+            h = y1 - y0
+            ln["_bullet"] = any(x0 - 3 * h < m[2] <= x0 + 1 and min(y1, m[3]) - max(y0, m[1]) > h * 0.3
+                                for m in marks)
+
+    def col_right(line):
+        """Right edge of the text column `line` belongs to (lines sharing its left edge)."""
+        x0 = line["bbox"][0]
+        return max([x1 for a, x1 in edges if abs(a - x0) < 3] + [line["bbox"][2]])
+
+    for block in blocks:
+        cur = None
+        for line in block["lines"]:
+            if not "".join(s["text"] for s in line["spans"]).strip():
+                continue
+            if abs(line["dir"][0] - 1) > 0.01:       # rotated text: leave it alone
+                cur = None
+                continue
+            span = dominant(line)
+            first = line["spans"][0]["text"].lstrip()[:1]
+            if cur is not None:
+                prev = cur.lines[-1]["bbox"]
+                size = span["size"]
+                new = (style(span) != style(cur.span)
+                       or (first and first in BULLETS) or line.get("_bullet")
+                       or line["bbox"][1] - prev[3] > size * 0.6      # paragraph gap
+                       or line["bbox"][1] < prev[3] - size * 0.5      # side by side
+                       or not continues(cur.lines[-1], line, col_right(cur.lines[-1])))
+                if not new:
+                    cur.lines.append(line)
+                    cur.rect |= line["bbox"]
+                    continue
+            cur = Para(line, span)
+            cur.col_right = col_right(line)
+            out.append(cur)
+    return merge_blocks(out)
+
+
+def join_split_lines(blocks):
+    """Justified text has wide word gaps, and PDF extraction often cuts such a line
+    into several pieces (even several blocks). Glue pieces back together when they
+    share a baseline and font size and the gap is under about one character height."""
+    lines = [(bi, ln) for bi, b in enumerate(blocks) for ln in b["lines"]
+             if ln["spans"] and abs(ln["dir"][0] - 1) <= 0.01]
+    lines.sort(key=lambda t: (round(t[1]["spans"][0]["origin"][1]), t[1]["bbox"][0]))
+    gone = set()
+    for i, (_, a) in enumerate(lines):
+        if id(a) in gone:
+            continue
+        for _, b in lines[i + 1:]:
+            if id(b) in gone:
+                continue
+            sa, sb = a["spans"][-1], b["spans"][0]
+            if abs(sa["origin"][1] - sb["origin"][1]) > 0.5:
+                break
+            size = sa["size"]
+            gap = b["bbox"][0] - a["bbox"][2]
+            if abs(sa["size"] - sb["size"]) < 0.3 and -1 < gap < size * 1.2:
+                if not sa["text"].endswith(" "):
+                    sa["text"] += " "
+                a["spans"] = a["spans"] + b["spans"]
+                a["bbox"] = (a["bbox"][0], min(a["bbox"][1], b["bbox"][1]),
+                             b["bbox"][2], max(a["bbox"][3], b["bbox"][3]))
+                gone.add(id(b))
+            elif gap >= size * 1.2:
+                break
+    for b in blocks:
+        b["lines"] = [ln for ln in b["lines"] if id(ln) not in gone]
+    return [b for b in blocks if b["lines"]]
+
+
+def line_text(line):
+    return "".join(s["text"] for s in line["spans"]).strip()
+
+
+def continues(prev, line, col_right):
+    """True when `line` is the wrapped rest of `prev`, not a new item."""
+    a, b = line_text(prev), line_text(line)
+    if not a or not b:
+        return False
+    if b[0].islower():
+        return True
+    if a[-1] in ".!?;" or b[0] in BULLETS:
+        return False
+    size = dominant(line)["size"]
+    room = col_right - prev["bbox"][2]
+    if (b[0].isupper() or b[0].isdigit()) and a[-1] not in ",-–/(" and room > size * 1.5:
+        return False          # capital after a short line: a new list item
+    word = b.split()[0]
+    word_w = (line["bbox"][2] - line["bbox"][0]) * len(word) / max(len(b), 1)
+    return word_w > room - size * 0.3
+
+
+def text_x0(line):
+    """Where the words of a line start, after any bullet."""
+    for s in line["spans"]:
+        t = s["text"].strip()
+        if t and t not in BULLETS:
+            return s["bbox"][0]
+    return line["bbox"][0]
+
+
+def merge_blocks(paras):
+    """Many PDFs store every line as its own block: join a block to the one just
+    above it when the style matches and the left edges (or centres) line up."""
+    out = []
+    for q in paras:
+        first = "".join(s["text"] for s in q.lines[0]["spans"]).lstrip()[:1]
+        size = q.span["size"]
+        target = None
+        if first not in BULLETS and not q.lines[0].get("_bullet"):
+            for p in reversed(out[-12:]):
+                last = p.lines[-1]["bbox"]
+                gap = q.rect.y0 - last[3]
+                if style(p.span) != style(q.span) or not (-size * 0.3 < gap < size * 0.8):
+                    continue
+                left = abs(q.rect.x0 - text_x0(p.lines[-1])) < size * 0.5
+                centred = abs((q.rect.x0 + q.rect.x1) - (last[0] + last[2])) < size
+                if (left or centred) and continues(p.lines[-1], q.lines[0], max(p.rect.x1, q.rect.x1, p.col_right)):
+                    target = p
+                    break
+        if target:
+            target.lines += q.lines
+            target.rect |= q.rect
+        else:
+            out.append(q)
+    return out
+
+
+def needs_translation(text):
+    return bool(LETTERS.search(text))
+
+
+# ----------------------------------------------------------------- model --
+
+def chat(server, model, messages, max_tokens=8192, think=False):
+    body = {"messages": messages, "temperature": 0.2, "max_tokens": max_tokens,
+            # hybrid models (Qwen3.x, ...) think by default: translation does not need it
+            "chat_template_kwargs": {"enable_thinking": think}}
+    if model:
+        body["model"] = model
+    req = urllib.request.Request(server.rstrip("/") + "/v1/chat/completions",
+                                 data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=1800) as r:
+        msg = json.load(r)["choices"][0]["message"]
+    text = msg.get("content") or ""
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+
+
+def parse_json(text):
+    a, b = text.find("{"), text.rfind("}")
+    if a < 0 or b < a:
+        return {}
+    try:
+        return json.loads(text[a:b + 1])
+    except json.JSONDecodeError:
+        return {}
+
+
+def system_prompt(src, dst, context):
+    return (
+        f"You are a professional translator. Translate every value of the JSON object "
+        f"from {src} into {dst}. The texts are pieces of one document"
+        + (f" ({context})" if context else "") +
+        ". Rules: keep product names, model numbers, brand names, trademarks, "
+        "chemical formulas, numbers and units as written (only adapt the decimal separator to "
+        f"{dst} usage); keep bullets and "
+        "punctuation marks at the start of a text; use the usual technical terms of the "
+        "field; be as concise as the original because the translation must fit in the "
+        "same space; the texts are in reading order and neighbouring texts can be parts of one "
+        "heading or sentence split over several lines (for example 'WE HELP' then 'CHEMISTS'): "
+        "translate each part so that together they read as one correct phrase, and never move "
+        "words from one key to another; if a text needs no translation, return it unchanged. "
+        "Reply with only the JSON object, same keys, no comments.")
+
+
+SPACED = re.compile(r"(?<!\S)(?:[^\W\d_] ){3,}[^\W\d_](?!\S)")
+
+
+def unspace(text):
+    """'MILESTONE C O N N E C T' -> ('MILESTONE CONNECT', ['CONNECT']): models garble
+    letter-spaced words, so send them as plain words and space them out again after."""
+    words = []
+
+    def join(m):
+        words.append(m.group(0).replace(" ", ""))
+        return words[-1]
+    return SPACED.sub(join, text), words
+
+
+def respace(text, words):
+    for w in words:
+        text = re.sub(rf"\b{re.escape(w)}\b", " ".join(w), text, count=1)
+    return text
+
+
+def translate_batch(texts, args, context, strict=True):
+    """texts: list of str -> list of translations (None when the model failed)."""
+    plain = [unspace(t) for t in texts]
+    payload = {str(i + 1): t for i, (t, _) in enumerate(plain)}
+    messages = [{"role": "system", "content": system_prompt(args.src, args.to, context)},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+    got = parse_json(chat(args.server, args.model, messages, think=getattr(args, "think", False)))
+    out = []
+    for i, (src, words) in enumerate(plain):
+        t = got.get(str(i + 1))
+        others = {o for j, (o, _) in enumerate(plain) if j != i}
+        if strict:   # in a batch, answers can slip to the wrong key
+            ok = isinstance(t, str) and plausible(src, t) and (t.strip() not in others or t.strip() == src)
+        else:
+            ok = isinstance(t, str) and bool(t.strip())
+        out.append(respace(t, words) if ok else None)   # None -> retried on its own
+    return out
+
+
+def plausible(src, dst):
+    """Catch answers that went to the wrong key: empty, or far too long/short."""
+    a, b = len(src.strip()), len(dst.strip())
+    if b == 0:
+        return False
+    if a < 20:
+        return b <= a * 2.2 + 12
+    return 0.35 <= b / a <= 3.0
+
+
+def batches(texts, limit):
+    cur, size = [], 0
+    for t in texts:
+        if cur and size + len(t) > limit:
+            yield cur
+            cur, size = [], 0
+        cur.append(t)
+        size += len(t)
+    if cur:
+        yield cur
+
+
+# ----------------------------------------------------------------- fonts --
+
+class Fonts:
+    """Pick the font that draws a translation: the PDF's own font when it holds
+    every character needed, else the closest system font."""
+
+    def __init__(self, doc, rtl):
+        self.doc, self.rtl = doc, rtl
+        self.archive = pymupdf.Archive()
+        self.faces = {}       # css family -> @font-face rule
+        self.embedded = {}    # (page fonts) basefont -> (family, Font) or None
+        self.system = {}
+
+    def _add(self, family, filename, buffer):
+        if family not in self.faces:
+            self.archive.add(buffer, filename)
+            self.faces[family] = f"@font-face {{font-family: {family}; src: url({filename});}}"
+        return family
+
+    def load_page(self, page):
+        for xref, ext, _typ, base, _name, _enc in page.get_fonts():
+            key = base.split("+")[-1]
+            if key in self.embedded or ext in ("n/a", ""):
+                continue
+            try:
+                _n, ext, _t, buf = self.doc.extract_font(xref)
+                font = pymupdf.Font(fontbuffer=buf) if buf else None
+            except Exception:
+                font = None
+            self.embedded[key] = (f"emb{xref}", f"emb{xref}.{ext}", buf, font) if font else None
+
+    def _system(self, fontname, bold, italic):
+        n = fontname.lower()
+        kind = ("serif" if re.search(r"serif(?!.*sans)|times|garamond|minion|georgia|cambria", n)
+                and "sans" not in n else
+                "narrow" if re.search(r"cn\b|cond|narrow|-?cn[o]?$|compressed", n) else "sans")
+        suffix = {(False, False): "Regular", (True, False): "Bold",
+                  (False, True): "Italic", (True, True): "BoldItalic"}[(bold, italic)]
+        if self.rtl:
+            kind, candidates = "arabic", [f"NotoNaskhArabic-{'Bold' if bold else 'Regular'}",
+                                         f"NotoSansArabic-{'Bold' if bold else 'Regular'}"]
+        else:
+            candidates = [f"{c}-{suffix}" for c in SYSTEM_FONTS[kind]] + \
+                         [c if suffix == "Regular" else f"{c}-{suffix}" for c in SYSTEM_FONTS[kind]]
+        for c in candidates:
+            path = find_font_file(c)
+            if path:
+                fam = re.sub(r"\W", "", c)
+                with open(path, "rb") as f:
+                    return self._add(fam, os.path.basename(path), f.read())
+        return "sans-serif"
+
+    def family(self, span, text):
+        name = span["font"]
+        st = font_style(name, span["flags"])
+        emb = self.embedded.get(name)
+        if emb and not self.rtl:
+            fam, filename, buf, font = emb
+            if covers(font, text):
+                return self._add(fam, filename, buf), False, False   # the original font
+        web = web_font(st, text) if not self.rtl else None
+        if web:
+            fam, path = web
+            with open(path, "rb") as f:
+                return self._add(fam, os.path.basename(path), f.read()), False, False
+        bold, italic = st["weight"] >= 600, st["italic"]
+        key = (name, bold, italic)
+        if key not in self.system:
+            self.system[key] = self._system(name, bold, italic)
+        return self.system[key], bold, italic
+
+    @property
+    def css(self):
+        return "\n".join(self.faces.values())
+
+
+WEIGHTS = [("extralight", 200), ("ultralight", 200), ("hairline", 100), ("thin", 100),
+           ("semibold", 600), ("demibold", 600), ("extrabold", 800), ("ultrabold", 800),
+           ("light", 300), ("book", 400), ("regular", 400), ("roman", 400), ("medium", 500),
+           ("demi", 600), ("bold", 700), ("heavy", 800), ("black", 900),
+           ("lt", 300), ("md", 500), ("bd", 700), ("blk", 900)]
+FONT_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+                          "modelfit", "fonts")
+FONT_API = "https://api.fontsource.org/v1/fonts/"
+METRIC_TWINS = {"arial": "arimo", "helvetica": "arimo", "times-new-roman": "tinos", "times": "tinos",
+                "courier-new": "cousine", "courier": "cousine", "calibri": "carlito", "cambria": "caladea"}
+SUBSETS = ["latin", "latin-ext", "cyrillic", "cyrillic-ext", "greek", "greek-ext", "vietnamese"]
+
+
+def font_style(name, flags=0):
+    """'ABCDEF+RobotoCondensed-LightItalic' -> family words, weight, italic, width."""
+    base = name.split("+")[-1]
+    parts = re.split(r"[-,]", base, maxsplit=1)
+    fam, sty = parts[0], (parts[1] if len(parts) > 1 else "")
+    if not sty:   # 'ArialBold', 'TimesNewRomanPSMT'
+        m = re.search(r"(Bold|Italic|Light|Medium|Black|Oblique|Semibold).*$", fam)
+        if m:
+            fam, sty = fam[:m.start()], m.group(0)
+    low = sty.lower()
+    weight = next((w for k, w in WEIGHTS if k in low), 700 if flags & 16 else 400)
+    italic = bool(flags & 2) or bool(re.search(r"italic|oblique|\bit$|(?:cn|lt|md|bd|th|rg)o$|ital", low))
+    condensed = "cn" in low or bool(re.search(r"cond|narrow|compressed", low + " " + fam.lower()))
+    fam = re.sub(r"(LTStd|LTPro|Std|Pro|PSMT|MT|PS|OT|LT)$", "", fam)
+    slug = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", fam).lower().replace("_", "-")
+    if condensed and "condensed" in low and "condensed" not in slug:
+        slug += "-condensed"
+    serif = bool(re.search(r"serif(?!.*sans)|times|garamond|minion|georgia|cambria|caslon|baskerville|bodoni|palatino", fam.lower())) \
+        and "sans" not in fam.lower()
+    return {"slug": slug, "weight": weight, "italic": italic, "condensed": condensed, "serif": serif}
+
+
+def covers(font, text):
+    return all(ch.isspace() or font.has_glyph(ord(ch)) for ch in text)
+
+
+_API = {}
+
+
+def _req(url):
+    return urllib.request.Request(url, headers={"User-Agent": "modelfit"})
+
+
+def _get(url, path):
+    if os.path.exists(path):
+        return path
+    try:
+        with urllib.request.urlopen(_req(url), timeout=15) as r:
+            data = r.read()
+    except (urllib.error.URLError, OSError):
+        return None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+def font_info(slug):
+    """Fontsource metadata for one family, cached on disk (None = not a free font)."""
+    if slug not in _API:
+        meta = os.path.join(FONT_CACHE, slug + ".json")
+        if not os.path.exists(meta):
+            try:
+                with urllib.request.urlopen(_req(FONT_API + slug), timeout=15) as r:
+                    data = r.read()
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    _API[slug] = None
+                    return None
+                data = b"null"         # not on Fontsource: remember that
+            except (urllib.error.URLError, OSError):
+                _API[slug] = None      # offline: try again next run
+                return None
+            os.makedirs(FONT_CACHE, exist_ok=True)
+            with open(meta, "wb") as f:
+                f.write(data)
+        with open(meta, "rb") as f:
+            _API[slug] = json.load(f)
+    return _API[slug]
+
+
+def web_font(st, text):
+    """Download the same free font (or the closest free one) from Fontsource.
+    Only the font's family name is sent, never the document."""
+    alias = METRIC_TWINS.get(st["slug"].replace("-neue", ""))
+    substitute = (alias if alias and not st["condensed"] else "noto-serif" if st["serif"] else
+                  "roboto-condensed" if st["condensed"] else "roboto")
+    for slug in dict.fromkeys([st["slug"], substitute]):
+        info = font_info(slug) if slug else None
+        if not info or not info.get("variants"):
+            continue
+        w = min(info["variants"], key=lambda k: abs(int(k) - st["weight"]))
+        styles = info["variants"][w]
+        style = "italic" if st["italic"] and "italic" in styles else "normal"
+        for sub in SUBSETS:
+            url = styles[style].get(sub, {}).get("url", {}).get("ttf")
+            if not url:
+                continue
+            path = _get(url, os.path.join(FONT_CACHE, f"{slug}-{sub}-{w}-{style}.ttf"))
+            if path:
+                try:
+                    if covers(pymupdf.Font(fontfile=path), text):
+                        return re.sub(r"\W", "", f"{slug}{sub}{w}{style}"), path
+                except Exception:
+                    pass
+    return None
+
+
+_FONT_INDEX = None
+
+
+def find_font_file(stem):
+    global _FONT_INDEX
+    if _FONT_INDEX is None:
+        _FONT_INDEX = {}
+        for root in ("/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.local/share/fonts"),
+                     os.path.expanduser("~/.fonts"), "/Library/Fonts", "/System/Library/Fonts",
+                     os.path.expanduser("~/Library/Fonts"), "C:/Windows/Fonts"):
+            for d, _, files in os.walk(root):
+                for f in files:
+                    if f.lower().endswith((".ttf", ".otf")):
+                        _FONT_INDEX.setdefault(os.path.splitext(f)[0].lower(), os.path.join(d, f))
+    return _FONT_INDEX.get(stem.lower())
+
+
+# ----------------------------------------------------------------- write --
+
+def hex_color(c):
+    return f"#{c:06x}"
+
+
+def _overlaps_x(a, b):
+    return min(a[2], b[2]) - max(a[0], b[0]) > 0.5
+
+
+def erase_rect(line, x0, keep):
+    """The line's box trimmed so it does not touch any line in `keep`
+    (redaction deletes every glyph whose box it touches)."""
+    r = pymupdf.Rect(max(line["bbox"][0], x0), *line["bbox"][1:])
+    mid = (r.y0 + r.y1) / 2
+    for k in keep:
+        if not _overlaps_x(r, k) or k[3] <= r.y0 or k[1] >= r.y1:
+            continue
+        if (k[1] + k[3]) / 2 < mid:
+            r.y0 = max(r.y0, k[3] + 0.1)
+        else:
+            r.y1 = min(r.y1, k[1] - 0.1)
+    if r.y1 - r.y0 < 1:            # fully overlapped: fall back to the middle band
+        r.y0, r.y1 = mid - 0.5, mid + 0.5
+    return r
+
+
+def room_below(rect, others, limit):
+    """How far a box can grow downward before it reaches another text line."""
+    y = rect.y1 + limit
+    mid = (rect.y0 + rect.y1) / 2
+    for o in others:
+        if _overlaps_x(rect, o) and o[1] > mid:     # a line below (or reaching into the box)
+            y = min(y, o[1] - 0.5)
+    return max(rect.y1, y)
+
+
+def rewrite_page(page, paras, fonts):
+    todo = [p for p in paras if p.translation and p.translation.strip() != p.text]
+    if not todo:
+        return 0
+    ids = {id(p) for p in todo}
+    keep = [ln["bbox"] for p in paras if id(p) not in ids for ln in p.lines]
+    for p in todo:
+        for i, ln in enumerate(p.lines):
+            x0 = text_x0(ln) if i == 0 else ln["bbox"][0]
+            page.add_redact_annot(erase_rect(ln, x0, keep), fill=False, cross_out=False)
+    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                          graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                          text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+    for p in todo:
+        s = p.span
+        fam, bold, italic = fonts.family(s, p.translation)
+        align = "right" if fonts.rtl and p.align == "left" else p.align
+        css = (fonts.css + "\n"
+               f"body {{margin:0; padding:0;}} p {{margin:0; padding:0; font-family:{fam}; font-size:{s['size']:.2f}px;"
+               f" color:{hex_color(s['color'])}; line-height:{p.line_height:.2f};"
+               f" font-weight:{'bold' if bold else 'normal'}; font-style:{'italic' if italic else 'normal'};"
+               f" text-align:{align};{' direction:rtl;' if fonts.rtl else ''}}}")
+        html = "<p>" + (p.translation.replace("&", "&amp;").replace("<", "&lt;")
+                        .replace(">", "&gt;").replace("\n", "<br>")) + "</p>"
+        r = p.text_rect
+        others = [ln["bbox"] for q in paras if q is not p for ln in q.lines]
+        r.y1 = room_below(r, others, s["size"] * 0.35)   # room for descenders
+        if len(p.lines) == 1 and align == "left":
+            right = min(page.rect.x1 - 15, r.x1 + min(s["size"] * 2, 30))
+            for o in others:   # do not grow into text on the right
+                if o[0] >= r.x1 - 0.5 and min(o[3], r.y1) - max(o[1], r.y0) > 1:
+                    right = min(right, o[0] - 2)
+            r.x1 = max(r.x1, right)
+        if len(p.lines) == 1 and r.height < s["size"] * p.line_height * 1.9:
+            css += " p {white-space:nowrap;}"   # one-line text stays one line, shrunk if needed
+        page.insert_htmlbox(r, html, css=css, archive=fonts.archive, scale_low=0)
+    return len(todo)
+
+
+# ------------------------------------------------------------------ main --
+
+def parse_pages(spec, n):
+    if not spec:
+        return list(range(n))
+    pages = set()
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        pages.update(range(int(a) - 1, int(b or a)))
+    return sorted(p for p in pages if 0 <= p < n)
+
+
+def server_ok(server):
+    try:
+        urllib.request.urlopen(server.rstrip("/") + "/v1/models", timeout=5).read()
+        return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="modelfit translate", description=__doc__.split("\n\n")[0])
+    ap.add_argument("pdf")
+    ap.add_argument("--to", required=True, help="target language, e.g. English, French, Arabic")
+    ap.add_argument("--from", dest="src", default="the source language",
+                    help="source language (default: let the model tell)")
+    ap.add_argument("-o", "--output", help="output PDF (default: <name>_<LANG>.pdf)")
+    ap.add_argument("--pages", help="only these pages, e.g. 1-3,5")
+    ap.add_argument("--server", default="http://127.0.0.1:8080",
+                    help="OpenAI-compatible server (llama-server or Ollama at :11434)")
+    ap.add_argument("--model", help="model name (needed for Ollama)")
+    ap.add_argument("--context", default="", help="what the document is about, helps terminology")
+    ap.add_argument("--think", action="store_true",
+                    help="let hybrid models think before answering (slower)")
+    ap.add_argument("--batch-chars", type=int, default=2500, help="source characters per request")
+    a = ap.parse_args(argv)
+
+    if pymupdf is None:
+        print("modelfit translate needs PyMuPDF:  pip install pymupdf", file=sys.stderr)
+        return 1
+    if not server_ok(a.server):
+        print(f"No model server at {a.server}. Start one first, for example:\n"
+              f"  modelfit run <model>          (then rerun this command)\n"
+              f"  or pass --server http://127.0.0.1:11434 --model <ollama model>", file=sys.stderr)
+        return 1
+    base, _ = os.path.splitext(a.pdf)
+    out = a.output or f"{base}_{a.to[:2].upper()}.pdf"
+    cache_path = out + ".cache.json"
+    cache = json.load(open(cache_path)) if os.path.exists(cache_path) else {}
+
+    doc = pymupdf.open(a.pdf)
+    rtl = any(k in a.to.lower() for k in RTL_LANGS)
+    fonts = Fonts(doc, rtl)
+    pages = parse_pages(a.pages, doc.page_count)
+    t0, done = time.time(), 0
+    for n, pno in enumerate(pages, 1):
+        page = doc[pno]
+        paras = paragraphs(page)
+        if not paras:
+            print(f"page {pno + 1}: no text layer (scanned page?), kept as is")
+            continue
+        col = page.rect.width / 3   # reading order: by column, then top to bottom
+        ordered = sorted(paras, key=lambda p: (int(p.rect.x0 // col), p.rect.y0, p.rect.x0))
+        todo = list(dict.fromkeys(p.text for p in ordered
+                                  if needs_translation(p.text) and p.text not in cache))
+        for chunk in batches(todo, a.batch_chars):
+            got = translate_batch(chunk, a, a.context)
+            missing = [t for t, g in zip(chunk, got) if g is None]
+            for t, g in zip(chunk, got):
+                if g is not None:
+                    cache[t] = g
+            for t in missing:              # retry one by one
+                g = translate_batch([t], a, a.context, strict=False)[0]
+                if g is not None:
+                    cache[t] = g
+                else:
+                    print(f"  could not translate, kept: {t[:60]!r}")
+            with open(cache_path, "w") as f:
+                json.dump(cache, f, ensure_ascii=False, indent=0)
+        for p in paras:
+            p.translation = cache.get(p.text)
+        fonts.load_page(page)
+        done += rewrite_page(page, paras, fonts)
+        el = time.time() - t0
+        print(f"page {pno + 1}/{doc.page_count}: {len(paras)} text blocks, "
+              f"{el:.0f} s so far, ~{el / n * (len(pages) - n):.0f} s left", flush=True)
+    doc.subset_fonts()
+    doc.ez_save(out)
+    print(f"Saved {out}  ({done} text blocks translated in {time.time() - t0:.0f} s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
