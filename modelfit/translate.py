@@ -18,6 +18,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     import pymupdf
@@ -665,6 +666,8 @@ def main(argv=None):
     ap.add_argument("--think", action="store_true",
                     help="let hybrid models think before answering (slower)")
     ap.add_argument("--batch-chars", type=int, default=2500, help="source characters per request")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="requests sent at once (start the server with as many slots: -np N)")
     a = ap.parse_args(argv)
 
     if pymupdf is None:
@@ -684,43 +687,59 @@ def main(argv=None):
     rtl = any(k in a.to.lower() for k in RTL_LANGS)
     fonts = Fonts(doc, rtl)
     pages = parse_pages(a.pages, doc.page_count)
-    t0, done = time.time(), 0
-    for n, pno in enumerate(pages, 1):
+    t0 = time.time()
+
+    # 1. read every page: paragraphs in reading order
+    layout, todo = {}, []
+    for pno in pages:
         page = doc[pno]
         paras = paragraphs(page)
         if not paras:
             print(f"page {pno + 1}: no text layer (scanned page?), kept as is")
             continue
+        layout[pno] = paras
         col = page.rect.width / 3   # reading order: by column, then top to bottom
-        ordered = sorted(paras, key=lambda p: (int(p.rect.x0 // col), p.rect.y0, p.rect.x0))
-        todo = list(dict.fromkeys(p.text for p in ordered
-                                  if needs_translation(p.text) and p.text not in cache))
-        for chunk in batches(todo, a.batch_chars):
-            got = translate_batch(chunk, a, a.context)
-            missing = [t for t, g in zip(chunk, got) if g is None]
+        todo += [p.text for p in sorted(paras, key=lambda p: (int(p.rect.x0 // col), p.rect.y0, p.rect.x0))
+                 if needs_translation(p.text)]
+    todo = [t for t in dict.fromkeys(todo) if t not in cache]   # each text once per document
+
+    # 2. translate in batches that may span pages, `--parallel` requests at a time
+    chunks = list(batches(todo, a.batch_chars))
+    total = sum(len(t) for t in todo) or 1
+    done_chars = 0
+
+    def work(chunk):
+        got = translate_batch(chunk, a, a.context)
+        for i, (t, g) in enumerate(zip(chunk, got)):
+            if g is None:          # rejected or missing: retry this text alone
+                got[i] = translate_batch([t], a, a.context, strict=False)[0]
+        return chunk, got
+
+    with ThreadPoolExecutor(max_workers=max(1, a.parallel)) as pool:
+        for chunk, got in pool.map(work, chunks):
             for t, g in zip(chunk, got):
-                if g is not None:
-                    cache[t] = g
-            for t in missing:              # retry one by one
-                g = translate_batch([t], a, a.context, strict=False)[0]
                 if g is not None:
                     cache[t] = g
                 else:
                     print(f"  could not translate, kept: {t[:60]!r}")
             with open(cache_path, "w") as f:
                 json.dump(cache, f, ensure_ascii=False, indent=0)
+            done_chars += sum(len(t) for t in chunk)
+            el = time.time() - t0
+            print(f"translated {done_chars * 100 // total}% of the text, {el:.0f} s so far, "
+                  f"~{el / done_chars * (total - done_chars):.0f} s left", flush=True)
+
+    # 3. write the translations into the pages
+    n_done = 0
+    for pno, paras in layout.items():
         for p in paras:
             p.translation = cache.get(p.text)
-        fonts.load_page(page)
-        done += rewrite_page(page, paras, fonts)
-        el = time.time() - t0
-        print(f"page {pno + 1}/{doc.page_count}: {len(paras)} text blocks, "
-              f"{el:.0f} s so far, ~{el / n * (len(pages) - n):.0f} s left", flush=True)
+        fonts.load_page(doc[pno])
+        n_done += rewrite_page(doc[pno], paras, fonts)
     doc.subset_fonts()
     doc.ez_save(out)
-    print(f"Saved {out}  ({done} text blocks translated in {time.time() - t0:.0f} s)")
+    print(f"Saved {out}  ({n_done} text blocks translated in {time.time() - t0:.0f} s)")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
