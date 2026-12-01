@@ -49,6 +49,13 @@ class Reflow(unittest.TestCase):
                                       line(40, 120, "Nouvelle phrase"), 290))
 
 
+class Stacking(unittest.TestCase):
+    def test_wrapped_lines_overlap_table_cells_do_not(self):
+        self.assertTrue(tr.stacked((40, 0, 280, 10), (40, 12, 200, 22)))      # wrapped text
+        self.assertTrue(tr.stacked((60, 0, 260, 10), (110, 12, 210, 22)))     # centred
+        self.assertFalse(tr.stacked((391, 0, 445, 10), (32, 12, 105, 22)))    # next row, other column
+
+
 class Replies(unittest.TestCase):
     def test_parse_json_with_chatter(self):
         self.assertEqual(tr.parse_json('Sure! {"1": "a", "2": "b"} done'), {"1": "a", "2": "b"})

@@ -20,6 +20,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from .termbase import Glossary, Memory, default_glossary_path
+
 try:
     import pymupdf
 except ImportError:  # keep the rest of modelfit dependency-free
@@ -108,6 +110,19 @@ def paragraphs(page):
     blocks = join_split_lines([b for b in page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]
                                if b["type"] == 0])
     edges = [(ln["bbox"][0], ln["bbox"][2]) for b in blocks for ln in b["lines"]]
+    all_lines = [ln for b in blocks for ln in b["lines"]]
+    text_right = max((ln["bbox"][2] for ln in all_lines), default=page.rect.x1)
+    for ln in all_lines:
+        # free space right of a table cell (a line with two or more other texts on its
+        # row): up to the next cell, or to the margin for the last column. 0 otherwise
+        # (captions beside a picture or a text column, ordinary paragraphs).
+        x0, y0, x1, y1 = ln["bbox"]
+        row = [o["bbox"] for o in all_lines if o is not ln
+               and min(y1, o["bbox"][3]) - max(y0, o["bbox"][1]) > (y1 - y0) * 0.3]
+        right = [o[0] for o in row if o[0] >= x1 - 1]
+        left = [o for o in row if o[2] <= x0 + 1]
+        cells = len(right) + len(left) >= 2       # a table row: two or more other cells
+        ln["_free"] = ((min(right) - x1) if right else text_right - x1) if cells else 0
 
     marks = [sp["bbox"] for b in blocks for ln in b["lines"] for sp in ln["spans"]
              if sp["text"].strip() and sp["text"].strip() in BULLETS]
@@ -140,6 +155,7 @@ def paragraphs(page):
                        or (first and first in BULLETS) or line.get("_bullet")
                        or line["bbox"][1] - prev[3] > size * 0.6      # paragraph gap
                        or line["bbox"][1] < prev[3] - size * 0.5      # side by side
+                       or not stacked(prev, line["bbox"])              # another table column
                        or not continues(cur.lines[-1], line, col_right(cur.lines[-1])))
                 if not new:
                     cur.lines.append(line)
@@ -184,6 +200,13 @@ def join_split_lines(blocks):
     return [b for b in blocks if b["lines"]]
 
 
+def stacked(a, b):
+    """True when box b sits under box a (they overlap horizontally), as wrapped lines do;
+    table cells of different columns do not."""
+    overlap = min(a[2], b[2]) - max(a[0], b[0])
+    return overlap > 0.5 * min(a[2] - a[0], b[2] - b[0])
+
+
 def line_text(line):
     return "".join(s["text"] for s in line["spans"]).strip()
 
@@ -199,8 +222,9 @@ def continues(prev, line, col_right):
         return False
     size = dominant(line)["size"]
     room = col_right - prev["bbox"][2]
-    if (b[0].isupper() or b[0].isdigit()) and a[-1] not in ",-–/(" and room > size * 1.5:
-        return False          # capital after a short line: a new list item
+    cell = prev.get("_free", 0) > size * 4 and not (a.isupper() and b.isupper())  # caps: a heading
+    if (b[0].isupper() or b[0].isdigit()) and a[-1] not in ",-–/(" and (room > size * 1.5 or cell):
+        return False          # capital after a line that was not full: a new item (or table cell)
     word = b.split()[0]
     word_w = (line["bbox"][2] - line["bbox"][0]) * len(word) / max(len(b), 1)
     return word_w > room - size * 0.3
@@ -310,12 +334,15 @@ def respace(text, words):
     return text
 
 
-def translate_batch(texts, args, context, strict=True):
-    """texts: list of str -> list of translations (None when the model failed)."""
+def translate_batch(texts, args, context, strict=True, glossary=None):
+    """texts: list of str -> list of translations (None when the model failed).
+    Glossary terms found in the texts are listed in the user message, not the system
+    prompt, so the system prompt stays identical and the server can reuse its cache."""
     plain = [unspace(t) for t in texts]
     payload = {str(i + 1): t for i, (t, _) in enumerate(plain)}
+    hint = glossary.hint(texts) if glossary else ""
     messages = [{"role": "system", "content": system_prompt(args.src, args.to, context)},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+                {"role": "user", "content": hint + json.dumps(payload, ensure_ascii=False)}]
     got = parse_json(chat(args.server, args.model, messages, think=getattr(args, "think", False)))
     out = []
     for i, (src, words) in enumerate(plain):
@@ -668,6 +695,13 @@ def main(argv=None):
     ap.add_argument("--batch-chars", type=int, default=2500, help="source characters per request")
     ap.add_argument("--parallel", type=int, default=1,
                     help="requests sent at once (start the server with as many slots: -np N)")
+    ap.add_argument("--glossary", action="append", default=[], metavar="CSV",
+                    help="terms that must be translated a fixed way (repeatable; also loads "
+                         "~/.config/modelfit/glossary/<from>-<to>.csv when it exists)")
+    ap.add_argument("--no-memory", action="store_true",
+                    help="do not use or fill the shared translation memory")
+    ap.add_argument("--refresh", action="store_true",
+                    help="translate again even if the memory already has a translation")
     a = ap.parse_args(argv)
 
     if pymupdf is None:
@@ -680,8 +714,19 @@ def main(argv=None):
         return 1
     base, _ = os.path.splitext(a.pdf)
     out = a.output or f"{base}_{a.to[:2].upper()}.pdf"
-    cache_path = out + ".cache.json"
-    cache = json.load(open(cache_path)) if os.path.exists(cache_path) else {}
+    paths = [p for p in [default_glossary_path(a.src, a.to)] if os.path.exists(p)]
+    for p in a.glossary:
+        if not os.path.exists(p):
+            print(f"glossary not found: {p}", file=sys.stderr)
+            return 1
+        paths.append(p)
+    glossary = Glossary.load(paths)
+    if len(glossary):
+        print(f"glossary: {len(glossary)} terms from {', '.join(paths)}")
+    memory = None if a.no_memory else Memory()
+    cache_path = out + ".cache.json"     # only used with --no-memory (resume support)
+    cache = json.load(open(cache_path)) if a.no_memory and os.path.exists(cache_path) else {}
+    checked = set()                      # texts whose translation a person checked
 
     doc = pymupdf.open(a.pdf)
     rtl = any(k in a.to.lower() for k in RTL_LANGS)
@@ -701,7 +746,19 @@ def main(argv=None):
         col = page.rect.width / 3   # reading order: by column, then top to bottom
         todo += [p.text for p in sorted(paras, key=lambda p: (int(p.rect.x0 // col), p.rect.y0, p.rect.x0))
                  if needs_translation(p.text)]
-    todo = [t for t in dict.fromkeys(todo) if t not in cache]   # each text once per document
+    todo = list(dict.fromkeys(todo))     # each text once per document
+    reused = 0
+    if memory and not a.refresh:
+        for t, (g, ok) in memory.get(a.src, a.to, todo).items():
+            if ok or not glossary.violations(t, g):     # glossary changed since? translate again
+                cache[t] = g
+                reused += 1
+                if ok:
+                    checked.add(t)
+    todo = [t for t in todo if t not in cache]
+    if memory:
+        print(f"translation memory: {reused} texts reused, {len(todo)} to translate")
+    review = []                          # (text, missing glossary terms) for the person to check
 
     # 2. translate in batches that may span pages, `--parallel` requests at a time
     chunks = list(batches(todo, a.batch_chars))
@@ -709,21 +766,30 @@ def main(argv=None):
     done_chars = 0
 
     def work(chunk):
-        got = translate_batch(chunk, a, a.context)
+        got = translate_batch(chunk, a, a.context, glossary=glossary)
         for i, (t, g) in enumerate(zip(chunk, got)):
-            if g is None:          # rejected or missing: retry this text alone
-                got[i] = translate_batch([t], a, a.context, strict=False)[0]
+            if g is None or glossary.violations(t, g):   # rejected, or glossary not followed:
+                g2 = translate_batch([t], a, a.context, strict=False, glossary=glossary)[0]
+                if g2 is not None and (g is None or len(glossary.violations(t, g2))
+                                       < len(glossary.violations(t, g))):
+                    got[i] = g2        # retry alone, keep it if it is better
         return chunk, got
 
     with ThreadPoolExecutor(max_workers=max(1, a.parallel)) as pool:
         for chunk, got in pool.map(work, chunks):
             for t, g in zip(chunk, got):
-                if g is not None:
-                    cache[t] = g
-                else:
+                if g is None:
                     print(f"  could not translate, kept: {t[:60]!r}")
-            with open(cache_path, "w") as f:
-                json.dump(cache, f, ensure_ascii=False, indent=0)
+                    continue
+                cache[t] = g
+                missing = glossary.violations(t, g)
+                if missing:
+                    review.append((t, missing))
+                if memory:
+                    memory.put(a.src, a.to, t, g, origin=os.path.basename(a.pdf))
+            if not memory:
+                with open(cache_path, "w") as f:
+                    json.dump(cache, f, ensure_ascii=False, indent=0)
             done_chars += sum(len(t) for t in chunk)
             el = time.time() - t0
             print(f"translated {done_chars * 100 // total}% of the text, {el:.0f} s so far, "
@@ -739,6 +805,12 @@ def main(argv=None):
     doc.subset_fonts()
     doc.ez_save(out)
     print(f"Saved {out}  ({n_done} text blocks translated in {time.time() - t0:.0f} s)")
+    if review:
+        print(f"\nPlease check {len(review)} text(s) where a glossary term was not used "
+              f"(fix them with `modelfit memory export/import`):")
+        for t, missing in review:
+            terms = "; ".join(f"{s} => {d}" for s, d in missing)
+            print(f"  - {t[:70]!r}\n      expected: {terms}")
     return 0
 
 if __name__ == "__main__":
