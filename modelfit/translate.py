@@ -619,11 +619,15 @@ def room_below(rect, others, limit):
     return max(rect.y1, y)
 
 
+MIN_SCALE = 0.85   # a one-line item is shrunk at most this much before it may wrap
+
+
 def rewrite_page(page, paras, fonts):
     todo = [p for p in paras if p.translation and p.translation.strip() != p.text]
     if not todo:
         return 0
     ids = {id(p) for p in todo}
+    pictures = [i["bbox"] for i in page.get_image_info()]
     keep = [ln["bbox"] for p in paras if id(p) not in ids for ln in p.lines]
     for p in todo:
         for i, ln in enumerate(p.lines):
@@ -646,14 +650,31 @@ def rewrite_page(page, paras, fonts):
         r = p.text_rect
         others = [ln["bbox"] for q in paras if q is not p for ln in q.lines]
         r.y1 = room_below(r, others, s["size"] * 0.35)   # room for descenders
+        one_line = len(p.lines) == 1 and r.height < s["size"] * p.line_height * 1.9
         if len(p.lines) == 1 and align == "left":
-            right = min(page.rect.x1 - 15, r.x1 + min(s["size"] * 2, 30))
-            for o in others:   # do not grow into text on the right
+            # A longer translation may use the rest of its text column (or table cell),
+            # but never runs into text or a picture on the right.
+            ln = p.lines[0]
+            right = min(page.rect.x1 - 15,
+                        max(r.x1 + min(s["size"] * 2, 30), getattr(p, "col_right", r.x1),
+                            ln["bbox"][2] + ln.get("_free", 0) - 2))
+            for o in others + pictures:
                 if o[0] >= r.x1 - 0.5 and min(o[3], r.y1) - max(o[1], r.y0) > 1:
                     right = min(right, o[0] - 2)
             r.x1 = max(r.x1, right)
-        if len(p.lines) == 1 and r.height < s["size"] * p.line_height * 1.9:
-            css += " p {white-space:nowrap;}"   # one-line text stays one line, shrunk if needed
+        if one_line:
+            # One line stays one line if that needs little shrinking; otherwise it may
+            # wrap onto the free space below; only as a last resort is it shrunk further.
+            nowrap = css + " p {white-space:nowrap;}"
+            if page.insert_htmlbox(r, html, css=nowrap, archive=fonts.archive,
+                                   scale_low=MIN_SCALE)[0] >= 0:
+                continue
+            tall = pymupdf.Rect(r.x0, r.y0, r.x1,
+                                room_below(r, others, s["size"] * p.line_height * 1.35))
+            if tall.height > r.height + s["size"] * 0.5 and page.insert_htmlbox(
+                    tall, html, css=css, archive=fonts.archive, scale_low=MIN_SCALE)[0] >= 0:
+                continue
+            css = nowrap
         page.insert_htmlbox(r, html, css=css, archive=fonts.archive, scale_low=0)
     return len(todo)
 

@@ -109,6 +109,47 @@ class Layout(unittest.TestCase):
         self.assertNotIn("Bonjour", page.get_text())
         self.assertIn("12345", page.get_text())
 
+    def _rewrite(self, page, translations):
+        paras = tr.paragraphs(page)
+        for p in paras:
+            p.translation = translations.get(p.text)
+        fonts = tr.Fonts(page.parent, rtl=False)
+        fonts.load_page(page)
+        tr.rewrite_page(page, paras, fonts)
+        return [(sp["text"], sp["size"], sp["bbox"]) for b in page.get_text("dict")["blocks"]
+                for ln in b.get("lines", []) for sp in ln["spans"] if sp["text"].strip()]
+
+    def test_longer_one_line_item_uses_its_column(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "Key features:", fontsize=11)
+        page.insert_text((72, 140), "A long body line that sets how wide the text column is here.",
+                         fontsize=11)
+        spans = self._rewrite(page, {"Key features:": "Caractéristiques principales :"})
+        size = [s for t, s, _ in spans if t.startswith("Caract")][0]
+        self.assertGreaterEqual(size, 11 * tr.MIN_SCALE - 0.01)   # was shrunk to ~5 pt
+
+    def test_blocked_one_line_item_wraps_instead_of_shrinking(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "Key features:", fontsize=11)
+        page.insert_text((160, 100), "Other column", fontsize=11)
+        spans = self._rewrite(page, {"Key features:": "Caractéristiques principales du produit :"})
+        mine = [(s, b) for t, s, b in spans if "Other" not in t and "column" not in t]
+        self.assertGreater(len({round(b[1]) for _, b in mine}), 1)       # two lines
+        self.assertTrue(all(s >= 11 * tr.MIN_SCALE - 0.01 for s, _ in mine))
+        self.assertTrue(all(b[2] <= 160 for _, b in mine))              # not over the neighbour
+
+    def test_one_line_item_stops_before_a_picture(self):
+        pymupdf = tr.pymupdf
+        page = pymupdf.open().new_page()
+        page.insert_text((72, 100), "Key features:", fontsize=11)
+        page.insert_text((72, 160), "A long body line that sets how wide the text column is here.",
+                         fontsize=11)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
+        page.insert_image(pymupdf.Rect(200, 85, 260, 125), pixmap=pix, keep_proportion=False)
+        spans = self._rewrite(page, {"Key features:": "Caractéristiques principales du produit :"})
+        mine = [b for t, _, b in spans if "long body" not in t and "column" not in t]
+        self.assertTrue(all(b[2] <= 200 for b in mine))
+
 
 if __name__ == "__main__":
     unittest.main()
