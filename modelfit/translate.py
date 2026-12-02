@@ -673,7 +673,9 @@ def find_font_file(stem):
         _FONT_INDEX = {}
         for root in ("/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.local/share/fonts"),
                      os.path.expanduser("~/.fonts"), "/Library/Fonts", "/System/Library/Fonts",
-                     os.path.expanduser("~/Library/Fonts"), "C:/Windows/Fonts"):
+                     os.path.expanduser("~/Library/Fonts"),
+                     os.path.join(os.environ.get("WINDIR", "C:/Windows"), "Fonts"),
+                     os.path.join(os.environ.get("LOCALAPPDATA", "~"), "Microsoft/Windows/Fonts")):
             for d, _, files in os.walk(root):
                 for f in files:
                     if f.lower().endswith((".ttf", ".otf")):
@@ -897,7 +899,7 @@ def main(argv=None):
         print(f"glossary: {len(glossary)} terms from {', '.join(paths)}")
     memory = None if a.no_memory else Memory()
     cache_path = out + ".cache.json"     # only used with --no-memory (resume support)
-    cache = json.load(open(cache_path)) if a.no_memory and os.path.exists(cache_path) else {}
+    cache = json.load(open(cache_path, encoding="utf-8")) if a.no_memory and os.path.exists(cache_path) else {}
     checked = set()                      # texts whose translation a person checked
 
     doc = pymupdf.open(a.pdf)
@@ -971,7 +973,7 @@ def main(argv=None):
                 if memory:
                     memory.put(a.src, a.to, t, g, origin=os.path.basename(a.pdf))
             if not memory:
-                with open(cache_path, "w") as f:
+                with open(cache_path, "w", encoding="utf-8") as f:
                     json.dump(cache, f, ensure_ascii=False, indent=0)
             done_chars += sum(len(t) for t in chunk)
             el = time.time() - t0
