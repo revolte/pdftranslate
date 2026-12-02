@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+from .providers import PROVIDERS, ProviderError, local_ok, make_backend
 from .termbase import Glossary, Memory, default_glossary_path
 
 try:
@@ -384,21 +385,6 @@ def needs_translation(text):
 
 # ----------------------------------------------------------------- model --
 
-def chat(server, model, messages, max_tokens=8192, think=False):
-    body = {"messages": messages, "temperature": 0.2, "max_tokens": max_tokens,
-            # hybrid models (Qwen3.x, ...) think by default: translation does not need it
-            "chat_template_kwargs": {"enable_thinking": think}}
-    if model:
-        body["model"] = model
-    req = urllib.request.Request(server.rstrip("/") + "/v1/chat/completions",
-                                 data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=1800) as r:
-        msg = json.load(r)["choices"][0]["message"]
-    text = msg.get("content") or ""
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
-
-
 def parse_json(text):
     a, b = text.find("{"), text.rfind("}")
     if a < 0 or b < a:
@@ -455,7 +441,7 @@ def translate_batch(texts, args, context, strict=True, glossary=None):
     hint = glossary.hint(texts) if glossary else ""
     messages = [{"role": "system", "content": system_prompt(args.src, args.to, context)},
                 {"role": "user", "content": hint + json.dumps(payload, ensure_ascii=False)}]
-    got = parse_json(chat(args.server, args.model, messages, think=getattr(args, "think", False)))
+    got = parse_json(args.backend.chat(messages, think=getattr(args, "think", False)))
     out = []
     for i, (src, words) in enumerate(plain):
         t = got.get(str(i + 1))
@@ -846,14 +832,6 @@ def parse_pages(spec, n):
     return sorted(p for p in pages if 0 <= p < n)
 
 
-def server_ok(server):
-    try:
-        urllib.request.urlopen(server.rstrip("/") + "/v1/models", timeout=5).read()
-        return True
-    except (urllib.error.URLError, OSError):
-        return False
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="modelfit translate", description=__doc__.split("\n\n")[0])
     ap.add_argument("pdf")
@@ -862,13 +840,19 @@ def main(argv=None):
                     help="source language (default: let the model tell)")
     ap.add_argument("-o", "--output", help="output PDF (default: <name>_<LANG>.pdf)")
     ap.add_argument("--pages", help="only these pages, e.g. 1-3,5")
+    ap.add_argument("--provider", choices=["local"] + list(PROVIDERS), default="local",
+                    help="local (default: your own model server, nothing leaves the PC), or an "
+                         "online service with a free key: gemini (GEMINI_API_KEY) or "
+                         "openrouter (OPENROUTER_API_KEY). Online, the text is sent to it.")
     ap.add_argument("--server", default="http://127.0.0.1:8080",
-                    help="OpenAI-compatible server (llama-server or Ollama at :11434)")
-    ap.add_argument("--model", help="model name (needed for Ollama)")
+                    help="local OpenAI-compatible server (llama-server, or Ollama at :11434)")
+    ap.add_argument("--model", help="model name (needed for Ollama; online: chosen automatically)")
     ap.add_argument("--context", default="", help="what the document is about, helps terminology")
     ap.add_argument("--think", action="store_true",
                     help="let hybrid models think before answering (slower)")
-    ap.add_argument("--batch-chars", type=int, default=2500, help="source characters per request")
+    ap.add_argument("--batch-chars", type=int,
+                    help="source characters per request (default 2500 local, 6000 online: "
+                         "fewer requests for free daily quotas)")
     ap.add_argument("--parallel", type=int, default=1,
                     help="requests sent at once (start the server with as many slots: -np N)")
     ap.add_argument("--glossary", action="append", default=[], metavar="CSV",
@@ -883,11 +867,23 @@ def main(argv=None):
     if pymupdf is None:
         print("modelfit translate needs PyMuPDF:  pip install pymupdf", file=sys.stderr)
         return 1
-    if not server_ok(a.server):
+    if a.provider == "local" and not local_ok(a.server):
         print(f"No model server at {a.server}. Start one first, for example:\n"
               f"  modelfit run <model>          (then rerun this command)\n"
-              f"  or pass --server http://127.0.0.1:11434 --model <ollama model>", file=sys.stderr)
+              f"  or pass --server http://127.0.0.1:11434 --model <ollama model>\n"
+              f"  or translate online with a free key: --provider gemini | openrouter",
+              file=sys.stderr)
         return 1
+    try:
+        a.backend = make_backend(a.provider, a.server, a.model)
+    except ProviderError as e:
+        print(e, file=sys.stderr)
+        return 1
+    if a.batch_chars is None:
+        a.batch_chars = 2500 if a.backend.local else 6000
+    if not a.backend.local:
+        print(f"translating online with {a.backend.label}: the document's text is sent to "
+              f"{PROVIDERS[a.provider]['name']} (free tiers may use it to improve their models)")
     base, _ = os.path.splitext(a.pdf)
     out = a.output or f"{base}_{a.to[:2].upper()}.pdf"
     paths = [p for p in [default_glossary_path(a.src, a.to)] if os.path.exists(p)]
@@ -952,7 +948,18 @@ def main(argv=None):
         return chunk, got
 
     with ThreadPoolExecutor(max_workers=max(1, a.parallel)) as pool:
-        for chunk, got in pool.map(work, chunks):
+        results = pool.map(work, chunks)
+        while True:
+            try:
+                chunk, got = next(results)
+            except StopIteration:
+                break
+            except ProviderError as e:       # online quota used up, key refused, ...
+                print(f"stopped: {e}", file=sys.stderr)
+                print("The translations received so far are saved"
+                      + (" in the translation memory" if memory else f" in {cache_path}")
+                      + "; run the same command again later to continue.", file=sys.stderr)
+                return 1
             for t, g in zip(chunk, got):
                 if g is None:
                     print(f"  could not translate, kept: {t[:60]!r}")
