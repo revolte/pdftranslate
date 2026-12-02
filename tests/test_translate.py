@@ -12,6 +12,8 @@ class FontNames(unittest.TestCase):
             "Arial-BoldItalicMT": ("arial", 700, True, False),
             "TimesNewRomanPSMT": ("times-new-roman", 400, False, False),
             "OpenSans-SemiBold": ("open-sans", 600, False, False),
+            "Arial Nova": ("arial-nova", 400, False, False),      # PowerPoint: crashed the download
+            "BCDEEE+Arial Nova Light": ("arial-nova", 300, False, False),
         }
         for name, (slug, weight, italic, condensed) in cases.items():
             st = tr.font_style(name)
@@ -149,6 +151,94 @@ class Layout(unittest.TestCase):
         spans = self._rewrite(page, {"Key features:": "Caractéristiques principales du produit :"})
         mine = [b for t, _, b in spans if "long body" not in t and "column" not in t]
         self.assertTrue(all(b[2] <= 200 for b in mine))
+
+    def _texts(self, page):
+        return [p.text for p in tr.paragraphs(page)]
+
+    def test_rule_between_lines_separates_items(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "EXPERTISE AND KNOW-HOW", fontsize=16)
+        page.draw_line((72, 106), (300, 106), width=0.5)
+        page.insert_text((72, 124), "RELIABLE RESULTS", fontsize=16)
+        self.assertEqual(self._texts(page), ["EXPERTISE AND KNOW-HOW", "RELIABLE RESULTS"])
+
+    def test_short_lowercase_list_lines_are_separate(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "A long body line that sets how wide the text column is here.",
+                         fontsize=11)
+        page.insert_text((72, 140), "for UltraFAST Heating", fontsize=14)
+        page.insert_text((72, 158), "for Sulfated Ashing", fontsize=14)
+        texts = self._texts(page)
+        self.assertIn("for UltraFAST Heating", texts)
+        self.assertIn("for Sulfated Ashing", texts)
+
+    def test_title_broken_before_lowercase_stays_one_item(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "A long body line that sets how wide the text column is here.",
+                         fontsize=11)
+        page.insert_text((72, 140), "The Game Changer", fontsize=14)
+        page.insert_text((72, 158), "in Microwave Synthesis", fontsize=14)
+        self.assertIn("The Game Changer in Microwave Synthesis", self._texts(page))
+
+    def _picture(self, page, rect):
+        pix = tr.pymupdf.Pixmap(tr.pymupdf.csRGB, tr.pymupdf.IRect(0, 0, 8, 8), False)
+        page.insert_image(tr.pymupdf.Rect(rect), pixmap=pix, keep_proportion=False)
+
+    def _centred(self, page, text, mid, y, size):
+        w = tr.pymupdf.get_text_length(text, fontsize=size)
+        page.insert_text((mid - w / 2, y), text, fontsize=size)
+
+    def test_caption_under_picture_is_centred_and_uses_its_width(self):
+        page = tr.pymupdf.open().new_page()
+        self._picture(page, (60, 60, 260, 160))
+        self._centred(page, "HIGH SAMPLE", 160, 180, 14)      # two lines of about equal width:
+        self._centred(page, "THROUGHPUT", 160, 197, 14)       # left or centred? the picture says
+        paras = tr.paragraphs(page)
+        self.assertEqual([p.align for p in paras], ["center"])
+        spans = self._rewrite(page, {"HIGH SAMPLE THROUGHPUT": "FORT DÉBIT D'ÉCHANTILLONS"})
+        for _, size, box in spans:                            # was ~8 pt and off-centre
+            self.assertGreaterEqual(size, 14 * tr.MIN_SCALE - 0.01)
+            self.assertAlmostEqual((box[0] + box[2]) / 2, 160, delta=3)
+            self.assertTrue(60 <= box[0] and box[2] <= 260)   # within the picture's width
+        self.assertGreater(max(b[2] - b[0] for _, _, b in spans), 110)   # wider than the English
+
+    def test_left_aligned_block_over_picture_stays_left(self):
+        page = tr.pymupdf.open().new_page()
+        self._picture(page, (0, 60, 400, 300))
+        for i, t in enumerate(("AT MILESTONE", "WE HELP", "CHEMISTS")):
+            page.insert_text((150, 330 + 30 * i), t, fontsize=24)
+        self.assertEqual({p.align for p in tr.paragraphs(page)}, {"left"})
+
+    def test_text_does_not_wrap_out_of_its_coloured_band(self):
+        page = tr.pymupdf.open().new_page()
+        page.draw_rect((0, 200, 500, 262), color=None, fill=(0.4, 0.5, 0.6))
+        page.insert_text((100, 250), "CHEMISTS", fontsize=40, color=(1, 1, 1))
+        spans = self._rewrite(page, {"CHEMISTS": "LES CHIMISTES"})
+        self.assertTrue(spans)
+        self.assertTrue(all(b[3] <= 263 for _, _, b in spans))     # was wrapped below the band
+
+    def test_symbol_font_glyphs_are_bullets(self):
+        self.assertTrue(tr.is_bullet(""))      # Wingdings check mark (PowerPoint lists)
+        self.assertTrue(tr.is_bullet("•"))
+        self.assertFalse(tr.is_bullet("A"))
+        self.assertFalse(tr.is_bullet("δ13C"))
+
+    def _words(self, page, words, x0, gap, y, size=12):
+        x = x0
+        for w in words:
+            page.insert_text((x, y), w, fontsize=size)
+            x += tr.pymupdf.get_text_length(w, fontsize=size) + gap
+
+    def test_widely_justified_line_is_joined(self):
+        page = tr.pymupdf.open().new_page()
+        self._words(page, ["Powerful", "software", "for", "results"], 42, 25, 100)
+        page.insert_text((42, 114), "visualization from PC", fontsize=12)
+        self.assertEqual(self._texts(page), ["Powerful software for results visualization from PC"])
+
+    def test_row_of_labels_is_not_joined(self):
+        page = tr.pymupdf.open().new_page()
+        self._words(page, ["Beverage", "Ceramics", "Chemicals"], 42, 25, 100, size=8)
+        self.assertEqual(len(self._texts(page)), 3)
 
 
 if __name__ == "__main__":

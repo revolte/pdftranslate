@@ -28,6 +28,13 @@ except ImportError:  # keep the rest of modelfit dependency-free
     pymupdf = None
 
 BULLETS = "•›‣▪▸►-–·◦■□➢✓"
+
+
+def is_bullet(t):
+    """A bullet mark: one of BULLETS, or a symbol-font glyph (Wingdings, Symbol...),
+    which PDFs store in the Unicode private use area (a Wingdings check mark is
+    U+F0FC). Such a glyph cannot be translated or shown in another font."""
+    return t in BULLETS or (bool(t) and all("\ue000" <= c <= "\uf8ff" for c in t))
 LETTERS = re.compile(r"[^\W\d_]{2,}")
 SYSTEM_FONTS = {  # (condensed, serif, bold, italic) -> candidates
     "sans": ["LiberationSans", "DejaVuSans", "NotoSans"],
@@ -47,6 +54,8 @@ class Para:
         self.span = span          # dominant span: font, size, colour
         self.rect = pymupdf.Rect(line["bbox"])
         self.translation = None
+        self.frame = None         # (x0, x1) of a picture this text is centred under/over
+        self.group = False        # one of several stacked lines sharing a left edge
 
     @property
     def text_rect(self):
@@ -74,6 +83,8 @@ class Para:
 
     @property
     def align(self):
+        if self.frame:
+            return "center"
         if len(self.lines) < 2:
             return "left"
         x0 = [text_x0(self.lines[0])] + [ln["bbox"][0] for ln in self.lines[1:]]
@@ -105,8 +116,56 @@ def style(span):
     return (span["font"], round(span["size"]), span["color"])
 
 
+def page_rules(page):
+    """Thin horizontal lines drawn on the page (table and list rules)."""
+    out = []
+    for d in page.get_drawings():
+        r = d["rect"]
+        if r.height < 2 and r.width > 20:
+            out.append(tuple(r))
+    return out
+
+
+def ruled_between(a, b, rules):
+    """True when a rule runs between box a and the box b below it."""
+    return any(a[3] - 1 <= (r[1] + r[3]) / 2 <= b[1] + 1 and _overlaps_x(r, a) and _overlaps_x(r, b)
+               for r in rules)
+
+
+def left_group(p, paras):
+    """True when p is one of several stacked items that share a left edge (a
+    left-aligned block of separate lines, as in a cover title)."""
+    size = p.span["size"]
+    for q in paras:
+        if q is p or abs(q.rect.x0 - p.rect.x0) > 1:
+            continue
+        gap = max(q.rect.y0 - p.rect.y1, p.rect.y0 - q.rect.y1)
+        if gap < max(size, q.span["size"]) and stacked(p.rect, q.rect):
+            return True
+    return False
+
+
+def picture_frame(p, pictures):
+    """(x0, x1) of a wider picture just above or below p whose centre every line of p
+    shares: p is its caption, centred under it, and may use the picture's width.
+    (Left/centre alignment cannot be told apart from the text alone when the lines
+    are of about equal length.)"""
+    size = p.span["size"]
+    for pic in pictures:
+        x0, y0, x1, y1 = pic
+        near = (p.rect.y0 - size * 3 <= y1 <= p.rect.y0 + 1) or (p.rect.y1 - 1 <= y0 <= p.rect.y1 + size * 3)
+        if not near or x1 - x0 < p.rect.width + size:
+            continue
+        mid = (x0 + x1) / 2
+        if all(abs((text_x0(ln) + ln["bbox"][2]) / 2 - mid) < max(2, size * 0.25) for ln in p.lines):
+            return (x0, x1)
+    return None
+
+
 def paragraphs(page):
     out = []
+    rules = page_rules(page)
+    pictures = [i["bbox"] for i in page.get_image_info()]
     blocks = join_split_lines([b for b in page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_WHITESPACE)["blocks"]
                                if b["type"] == 0])
     edges = [(ln["bbox"][0], ln["bbox"][2]) for b in blocks for ln in b["lines"]]
@@ -125,7 +184,7 @@ def paragraphs(page):
         ln["_free"] = ((min(right) - x1) if right else text_right - x1) if cells else 0
 
     marks = [sp["bbox"] for b in blocks for ln in b["lines"] for sp in ln["spans"]
-             if sp["text"].strip() and sp["text"].strip() in BULLETS]
+             if sp["text"].strip() and is_bullet(sp["text"].strip())]
     for b in blocks:           # a bullet glyph just left of a line starts a new item
         for ln in b["lines"]:
             x0, y0, _, y1 = ln["bbox"]
@@ -152,10 +211,11 @@ def paragraphs(page):
                 prev = cur.lines[-1]["bbox"]
                 size = span["size"]
                 new = (style(span) != style(cur.span)
-                       or (first and first in BULLETS) or line.get("_bullet")
+                       or (first and is_bullet(first)) or line.get("_bullet")
                        or line["bbox"][1] - prev[3] > size * 0.6      # paragraph gap
                        or line["bbox"][1] < prev[3] - size * 0.5      # side by side
                        or not stacked(prev, line["bbox"])              # another table column
+                       or ruled_between(prev, line["bbox"], rules)     # a list or table rule
                        or not continues(cur.lines[-1], line, col_right(cur.lines[-1])))
                 if not new:
                     cur.lines.append(line)
@@ -164,7 +224,11 @@ def paragraphs(page):
             cur = Para(line, span)
             cur.col_right = col_right(line)
             out.append(cur)
-    return merge_blocks(out)
+    out = merge_blocks(out, rules)
+    for p in out:
+        p.group = left_group(p, out)
+        p.frame = None if p.group else picture_frame(p, pictures)
+    return out
 
 
 def join_split_lines(blocks):
@@ -195,9 +259,50 @@ def join_split_lines(blocks):
                 gone.add(id(b))
             elif gap >= size * 1.2:
                 break
+    _join_even_gaps([ln for _, ln in lines if id(ln) not in gone], gone)
     for b in blocks:
         b["lines"] = [ln for ln in b["lines"] if id(ln) not in gone]
     return [b for b in blocks if b["lines"]]
+
+
+def _join_even_gaps(lines, gone):
+    """A fully justified short line (PowerPoint: 'Powerful   software   for   results')
+    can have word gaps of several character heights. Table cells are as far apart, but
+    their gaps differ (text lengths vary, columns are fixed); justified gaps are all
+    equal. Join three or more words on a baseline whose gaps agree within ~1 pt, when
+    the next line of the paragraph starts just below at the same x (a justified line is
+    never a paragraph's last; a row of labels under icons has nothing just below it)."""
+    def glue(a, b):
+        sa = a["spans"][-1]
+        if not sa["text"].endswith(" "):
+            sa["text"] += " "
+        a["spans"] = a["spans"] + b["spans"]
+        a["bbox"] = (a["bbox"][0], min(a["bbox"][1], b["bbox"][1]),
+                     b["bbox"][2], max(a["bbox"][3], b["bbox"][3]))
+        gone.add(id(b))
+
+    i = 0
+    while i < len(lines):
+        run = [lines[i]]
+        size = lines[i]["spans"][-1]["size"]
+        for ln in lines[i + 1:]:
+            prev = run[-1]
+            sa, sb = prev["spans"][-1], ln["spans"][0]
+            gap = ln["bbox"][0] - prev["bbox"][2]
+            if (abs(sa["origin"][1] - sb["origin"][1]) > 0.5 or abs(sa["size"] - sb["size"]) > 0.3
+                    or not 0 < gap < size * 4 or is_bullet(sb["text"].strip()[:1])
+                    or len(line_text(ln)) < 2 or len(line_text(prev)) < 2):
+                break
+            if len(run) > 1 and abs(gap - (run[1]["bbox"][0] - run[0]["bbox"][2])) > max(1.0, size * 0.08):
+                break
+            run.append(ln)
+        x = text_x0(run[0])
+        below = any(-size * 0.3 <= ln["bbox"][1] - run[0]["bbox"][3] < size * 0.8
+                    and abs(ln["bbox"][0] - x) < size * 0.5 for ln in lines)
+        if len(run) >= 3 and below:
+            for ln in run[1:]:
+                glue(run[0], ln)
+        i += len(run)
 
 
 def stacked(a, b):
@@ -216,17 +321,22 @@ def continues(prev, line, col_right):
     a, b = line_text(prev), line_text(line)
     if not a or not b:
         return False
-    if b[0].islower():
-        return True
-    if a[-1] in ".!?;" or b[0] in BULLETS:
+    if a[-1] in ".!?;" and not b[0].islower() or is_bullet(b[0]):
         return False
     size = dominant(line)["size"]
     room = col_right - prev["bbox"][2]
+    word = b.split()[0]
+    word_w = (line["bbox"][2] - line["bbox"][0]) * len(word) / max(len(b), 1)
+    if b[0].islower():
+        # A wrapped line breaks only where the next word did not fit. After a line that
+        # had room, a lowercase line is a new item when it repeats the first word (a list:
+        # "for X" / "for Y") or is an address; otherwise a deliberate break in a title.
+        if a[-1] in ",-–/(" or word_w + size * 1.5 > room:
+            return True
+        return not (word.lower() == a.split()[0].lower() or re.search(r"[.@/]", word))
     cell = prev.get("_free", 0) > size * 4 and not (a.isupper() and b.isupper())  # caps: a heading
     if (b[0].isupper() or b[0].isdigit()) and a[-1] not in ",-–/(" and (room > size * 1.5 or cell):
         return False          # capital after a line that was not full: a new item (or table cell)
-    word = b.split()[0]
-    word_w = (line["bbox"][2] - line["bbox"][0]) * len(word) / max(len(b), 1)
     return word_w > room - size * 0.3
 
 
@@ -234,12 +344,12 @@ def text_x0(line):
     """Where the words of a line start, after any bullet."""
     for s in line["spans"]:
         t = s["text"].strip()
-        if t and t not in BULLETS:
+        if t and not is_bullet(t):
             return s["bbox"][0]
     return line["bbox"][0]
 
 
-def merge_blocks(paras):
+def merge_blocks(paras, rules=()):
     """Many PDFs store every line as its own block: join a block to the one just
     above it when the style matches and the left edges (or centres) line up."""
     out = []
@@ -247,11 +357,13 @@ def merge_blocks(paras):
         first = "".join(s["text"] for s in q.lines[0]["spans"]).lstrip()[:1]
         size = q.span["size"]
         target = None
-        if first not in BULLETS and not q.lines[0].get("_bullet"):
+        if not is_bullet(first) and not q.lines[0].get("_bullet"):
             for p in reversed(out[-12:]):
                 last = p.lines[-1]["bbox"]
                 gap = q.rect.y0 - last[3]
                 if style(p.span) != style(q.span) or not (-size * 0.3 < gap < size * 0.8):
+                    continue
+                if ruled_between(last, q.lines[0]["bbox"], rules):
                     continue
                 left = abs(q.rect.x0 - text_x0(p.lines[-1])) < size * 0.5
                 centred = abs((q.rect.x0 + q.rect.x1) - (last[0] + last[2])) < size
@@ -481,7 +593,8 @@ def font_style(name, flags=0):
     italic = bool(flags & 2) or bool(re.search(r"italic|oblique|\bit$|(?:cn|lt|md|bd|th|rg)o$|ital", low))
     condensed = "cn" in low or bool(re.search(r"cond|narrow|compressed", low + " " + fam.lower()))
     fam = re.sub(r"(LTStd|LTPro|Std|Pro|PSMT|MT|PS|OT|LT)$", "", fam)
-    slug = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", fam).lower().replace("_", "-")
+    slug = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", fam).lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", slug).strip("-")      # 'Arial Nova' -> 'arial-nova'
     if condensed and "condensed" in low and "condensed" not in slug:
         slug += "-condensed"
     serif = bool(re.search(r"serif(?!.*sans)|times|garamond|minion|georgia|cambria|caslon|baskerville|bodoni|palatino", fam.lower())) \
@@ -506,7 +619,7 @@ def _get(url, path):
     try:
         with urllib.request.urlopen(_req(url), timeout=15) as r:
             data = r.read()
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, ValueError):
         return None
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
@@ -527,8 +640,8 @@ def font_info(slug):
                     _API[slug] = None
                     return None
                 data = b"null"         # not on Fontsource: remember that
-            except (urllib.error.URLError, OSError):
-                _API[slug] = None      # offline: try again next run
+            except (urllib.error.URLError, OSError, ValueError):
+                _API[slug] = None      # offline (or a name no URL can hold): try again next run
                 return None
             os.makedirs(FONT_CACHE, exist_ok=True)
             with open(meta, "wb") as f:
@@ -609,6 +722,22 @@ def erase_rect(line, x0, keep):
     return r
 
 
+def backgrounds(page):
+    """Filled shapes (coloured panels and bands) that text may sit on."""
+    return [tuple(d["rect"]) for d in page.get_drawings()
+            if d.get("fill") is not None and d["rect"].width > 20 and d["rect"].height > 20]
+
+
+def panel_bottom(rect, panels, page):
+    """Bottom of the smallest coloured panel holding rect (text must not grow out of
+    it: white text below a blue band would vanish), else the page bottom margin."""
+    holding = [b for b in panels if b[0] <= rect.x0 + 1 and b[2] >= rect.x1 - 1
+               and b[1] <= rect.y0 + 1 and b[3] >= rect.y1 - 1]
+    if holding:
+        return min(holding, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))[3]
+    return page.rect.y1 - 15
+
+
 def room_below(rect, others, limit):
     """How far a box can grow downward before it reaches another text line."""
     y = rect.y1 + limit
@@ -628,6 +757,8 @@ def rewrite_page(page, paras, fonts):
         return 0
     ids = {id(p) for p in todo}
     pictures = [i["bbox"] for i in page.get_image_info()]
+    rules = page_rules(page)
+    panels = backgrounds(page)
     keep = [ln["bbox"] for p in paras if id(p) not in ids for ln in p.lines]
     for p in todo:
         for i, ln in enumerate(p.lines):
@@ -662,6 +793,17 @@ def rewrite_page(page, paras, fonts):
                 if o[0] >= r.x1 - 0.5 and min(o[3], r.y1) - max(o[1], r.y0) > 1:
                     right = min(right, o[0] - 2)
             r.x1 = max(r.x1, right)
+        elif align == "center":
+            # Centred text may widen equally on both sides: across its picture for a
+            # caption, a little otherwise; never into other text or pictures.
+            mid = (r.x0 + r.x1) / 2
+            half = (p.frame[1] - p.frame[0]) / 2 - 2 if p.frame else r.width / 2 + min(s["size"] * 2, 30)
+            for o in others + pictures:
+                if min(o[3], r.y1) - max(o[1], r.y0) > 1 and not _overlaps_x(o, r):
+                    half = min(half, abs((o[0] if o[0] >= r.x1 else o[2]) - mid) - 2)
+            half = min(half, mid - page.rect.x0 - 10, page.rect.x1 - 10 - mid)
+            if half > r.width / 2:
+                r.x0, r.x1 = mid - half, mid + half
         if one_line:
             # One line stays one line if that needs little shrinking; otherwise it may
             # wrap onto the free space below; only as a last resort is it shrunk further.
@@ -669,12 +811,25 @@ def rewrite_page(page, paras, fonts):
             if page.insert_htmlbox(r, html, css=nowrap, archive=fonts.archive,
                                    scale_low=MIN_SCALE)[0] >= 0:
                 continue
-            tall = pymupdf.Rect(r.x0, r.y0, r.x1,
-                                room_below(r, others, s["size"] * p.line_height * 1.35))
+            tall = pymupdf.Rect(r.x0, r.y0, r.x1, min(
+                room_below(r, others + pictures + rules, s["size"] * p.line_height * 1.35),
+                panel_bottom(p.rect, panels, page)))
             if tall.height > r.height + s["size"] * 0.5 and page.insert_htmlbox(
                     tall, html, css=css, archive=fonts.archive, scale_low=MIN_SCALE)[0] >= 0:
                 continue
             css = nowrap
+        elif page.insert_htmlbox(r, html, css=css, archive=fonts.archive,
+                                 scale_low=MIN_SCALE)[0] >= 0:
+            continue
+        else:
+            # Too long for its box even shrunk a little: take one more line of free
+            # space below (not over text, pictures or rules) before shrinking further.
+            tall = pymupdf.Rect(r.x0, r.y0, r.x1, min(
+                room_below(r, others + pictures + rules, s["size"] * p.line_height * 1.35),
+                panel_bottom(p.rect, panels, page)))
+            if tall.height > r.height + s["size"] * 0.5 and page.insert_htmlbox(
+                    tall, html, css=css, archive=fonts.archive, scale_low=MIN_SCALE)[0] >= 0:
+                continue
         page.insert_htmlbox(r, html, css=css, archive=fonts.archive, scale_low=0)
     return len(todo)
 
