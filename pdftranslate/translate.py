@@ -7,7 +7,7 @@ and its translation is written into the same box, with the same size, colour,
 weight and alignment, shrunk only when it would not fit.
 
 Needs PyMuPDF (`pip install pymupdf`) and an OpenAI-compatible chat server:
-llama-server (for example started by `modelfit run`, the default) or Ollama (--server
+llama-server (for example started by `dofit run`, the default) or Ollama (--server
 http://127.0.0.1:11434 --model qwen3:8b).
 """
 import argparse
@@ -871,7 +871,7 @@ def main(argv=None):
         return 1
     if a.provider == "local" and not local_ok(a.server):
         print(f"No model server at {a.server}. Start one first, for example:\n"
-              f"  modelfit run <model>          (https://github.com/revolte/ai-modules)\n"
+              f"  dofit run <model>             (https://github.com/revolte/ai-modules)\n"
               f"  or llama-server -m <model.gguf> --port 8080\n"
               f"  or pass --server http://127.0.0.1:11434 --model <ollama model>\n"
               f"  or translate online with a free key: --provider gemini | openrouter",
