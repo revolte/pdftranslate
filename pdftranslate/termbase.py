@@ -1,4 +1,4 @@
-"""Glossary and translation memory for `modelfit translate`.
+"""Glossary and translation memory for `pdftranslate`.
 
 Glossary: a CSV file of terms that must always be translated the same way.
 
@@ -8,29 +8,59 @@ Glossary: a CSV file of terms that must always be translated the same way.
     ETHOS UP,ETHOS UP                (same on both sides = never translate)
 
 By default `translate --from English --to French` loads
-~/.config/modelfit/glossary/english-french.csv if it exists; --glossary adds more files.
+~/.config/pdftranslate/glossary/english-french.csv if it exists; --glossary adds more files.
 
 Translation memory: every translated text, shared by all documents, in
-~/.local/share/modelfit/memory.sqlite. Text seen before is reused without the model.
+~/.local/share/pdftranslate/memory.sqlite. Text seen before is reused without the model.
 Corrections: export to CSV, fix the target column in a spreadsheet, import back.
 Imported entries are marked as checked and are never overwritten by the model.
 
-    modelfit memory stats
-    modelfit memory export fixes.csv --from English --to French
-    modelfit memory import fixes.csv
+    pdftranslate memory stats
+    pdftranslate memory export fixes.csv --from English --to French
+    pdftranslate memory import fixes.csv
 """
 import argparse
 import csv
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
 import unicodedata
 
-CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "modelfit")
-DATA = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "modelfit")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "pdftranslate")
+DATA = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "pdftranslate")
 AUTO = "auto"
+# before the split from modelfit (2026-12) these lived under "modelfit"
+OLD_CONFIG = os.path.join(os.path.dirname(CONFIG), "modelfit")
+OLD_DATA = os.path.join(os.path.dirname(DATA), "modelfit")
+
+
+def migrate_old_data(font_cache=None):
+    """Move the glossary, translation memory and font cache from modelfit's folders,
+    once, when the new place is still empty. Returns the moved paths."""
+    pairs = [(os.path.join(OLD_CONFIG, "glossary"), os.path.join(CONFIG, "glossary"))]
+    pairs += [(os.path.join(OLD_DATA, "memory.sqlite" + x), os.path.join(DATA, "memory.sqlite" + x))
+              for x in ("", "-wal", "-shm")]
+    moved = []
+    if font_cache:                      # a cache: merge file by file, the new copy wins
+        old = os.path.join(os.path.dirname(os.path.dirname(font_cache)), "modelfit", "fonts")
+        if os.path.isdir(old):
+            os.makedirs(font_cache, exist_ok=True)
+            for name in os.listdir(old):
+                if not os.path.exists(os.path.join(font_cache, name)):
+                    shutil.move(os.path.join(old, name), font_cache)
+            shutil.rmtree(old, ignore_errors=True)
+            moved.append(font_cache)
+    for old, new in pairs:
+        if os.path.isdir(new) and not os.listdir(new):
+            os.rmdir(new)               # an empty folder (e.g. made by a test) counts as missing
+        if os.path.exists(old) and not os.path.exists(new):
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            shutil.move(old, new)
+            moved.append(new)
+    return moved
 
 
 def lang_key(name):
@@ -226,7 +256,7 @@ class Memory:
 # --------------------------------------------------------------------- cli --
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="modelfit memory",
+    ap = argparse.ArgumentParser(prog="pdftranslate memory",
                                  description="Look at and correct the translation memory.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("stats", help="entries per language pair")
@@ -247,7 +277,7 @@ def main(argv=None):
     elif a.cmd == "export":
         n = m.export_csv(a.csv, a.src, a.to)
         print(f"Wrote {n} texts to {a.csv}. Fix the 'translation' column, then: "
-              f"modelfit memory import {a.csv}")
+              f"pdftranslate memory import {a.csv}")
     else:
         print(f"Imported {m.import_csv(a.csv)} corrected or new texts as checked.")
     return 0

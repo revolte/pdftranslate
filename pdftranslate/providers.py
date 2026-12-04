@@ -1,4 +1,4 @@
-"""Where `modelfit translate` sends its text: a local OpenAI-compatible server (the
+"""Where `pdftranslate` sends its text: a local OpenAI-compatible server (the
 default: llama-server or Ollama, nothing leaves the PC) or an online service with a
 free key (Google Gemini, OpenRouter).
 
@@ -33,7 +33,7 @@ PROVIDERS = {
 # free OpenRouter models, best for translation first (by family; the list changes)
 OPENROUTER_FAMILIES = ("deepseek", "qwen", "gemini", "gemma", "llama", "mistral", "gpt-oss")
 RETRIES = 6                 # rate limits (HTTP 429) and busy servers are common on free tiers
-USER_AGENT = "modelfit"
+USER_AGENT = "pdftranslate"
 
 
 class ProviderError(Exception):

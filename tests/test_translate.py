@@ -1,6 +1,6 @@
 import unittest
 
-from modelfit import translate as tr
+from pdftranslate import translate as tr
 
 
 class FontNames(unittest.TestCase):

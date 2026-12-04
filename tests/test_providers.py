@@ -4,7 +4,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from modelfit import providers as pv
+from pdftranslate import providers as pv
 
 
 class FakeResponse(io.BytesIO):

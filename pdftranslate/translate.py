@@ -1,13 +1,13 @@
 """Translate a PDF with a local model and keep its layout.
 
-    modelfit translate brochure.pdf --to English
+    pdftranslate brochure.pdf --to English
 
 Each paragraph's text is removed from the page (images, colours and lines stay)
 and its translation is written into the same box, with the same size, colour,
 weight and alignment, shrunk only when it would not fit.
 
 Needs PyMuPDF (`pip install pymupdf`) and an OpenAI-compatible chat server:
-llama-server started by `modelfit run` (default) or Ollama (--server
+llama-server (for example started by `modelfit run`, the default) or Ollama (--server
 http://127.0.0.1:11434 --model qwen3:8b).
 """
 import argparse
@@ -25,7 +25,7 @@ from .termbase import Glossary, Memory, default_glossary_path
 
 try:
     import pymupdf
-except ImportError:  # keep the rest of modelfit dependency-free
+except ImportError:  # a clear message from main() instead of a traceback
     pymupdf = None
 
 BULLETS = "•›‣▪▸►-–·◦■□➢✓"
@@ -558,7 +558,7 @@ WEIGHTS = [("extralight", 200), ("ultralight", 200), ("hairline", 100), ("thin",
            ("demi", 600), ("bold", 700), ("heavy", 800), ("black", 900),
            ("lt", 300), ("md", 500), ("bd", 700), ("blk", 900)]
 FONT_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
-                          "modelfit", "fonts")
+                          "pdftranslate", "fonts")
 FONT_API = "https://api.fontsource.org/v1/fonts/"
 METRIC_TWINS = {"arial": "arimo", "helvetica": "arimo", "times-new-roman": "tinos", "times": "tinos",
                 "courier-new": "cousine", "courier": "cousine", "calibri": "carlito", "cambria": "caladea"}
@@ -596,7 +596,7 @@ _API = {}
 
 
 def _req(url):
-    return urllib.request.Request(url, headers={"User-Agent": "modelfit"})
+    return urllib.request.Request(url, headers={"User-Agent": "pdftranslate"})
 
 
 def _get(url, path):
@@ -835,7 +835,7 @@ def parse_pages(spec, n):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="modelfit translate", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="pdftranslate", description=__doc__.split("\n\n")[0])
     ap.add_argument("pdf")
     ap.add_argument("--to", required=True, help="target language, e.g. English, French, Arabic")
     ap.add_argument("--from", dest="src", default="the source language",
@@ -859,7 +859,7 @@ def main(argv=None):
                     help="requests sent at once (start the server with as many slots: -np N)")
     ap.add_argument("--glossary", action="append", default=[], metavar="CSV",
                     help="terms that must be translated a fixed way (repeatable; also loads "
-                         "~/.config/modelfit/glossary/<from>-<to>.csv when it exists)")
+                         "~/.config/pdftranslate/glossary/<from>-<to>.csv when it exists)")
     ap.add_argument("--no-memory", action="store_true",
                     help="do not use or fill the shared translation memory")
     ap.add_argument("--refresh", action="store_true",
@@ -867,11 +867,12 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     if pymupdf is None:
-        print("modelfit translate needs PyMuPDF:  pip install pymupdf", file=sys.stderr)
+        print("pdftranslate needs PyMuPDF:  pip install pymupdf", file=sys.stderr)
         return 1
     if a.provider == "local" and not local_ok(a.server):
         print(f"No model server at {a.server}. Start one first, for example:\n"
-              f"  modelfit run <model>          (then rerun this command)\n"
+              f"  modelfit run <model>          (https://github.com/revolte/ai-modules)\n"
+              f"  or llama-server -m <model.gguf> --port 8080\n"
               f"  or pass --server http://127.0.0.1:11434 --model <ollama model>\n"
               f"  or translate online with a free key: --provider gemini | openrouter",
               file=sys.stderr)
@@ -992,7 +993,7 @@ def main(argv=None):
     print(f"Saved {out}  ({n_done} text blocks translated in {time.time() - t0:.0f} s)")
     if review:
         print(f"\nPlease check {len(review)} text(s) where a glossary term was not used "
-              f"(fix them with `modelfit memory export/import`):")
+              f"(fix them with `pdftranslate memory export/import`):")
         for t, missing in review:
             terms = "; ".join(f"{s} => {d}" for s, d in missing)
             print(f"  - {t[:70]!r}\n      expected: {terms}")

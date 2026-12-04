@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdftranslate"
+dynamic = ["version"]
+description = "Translate a PDF with a local (or free online) language model and keep its layout: same fonts, sizes, colours and positions."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["pymupdf>=1.24"]
+keywords = ["pdf", "translation", "llm", "local-ai", "llama.cpp", "layout"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: Text Processing :: Linguistic",
+]
+
+[project.scripts]
+pdftranslate = "pdftranslate.cli:main"
+
+[tool.setuptools]
+packages = ["pdftranslate"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pdftranslate.__version__" }

@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 
-from modelfit.termbase import Glossary, Memory, lang_key
+from pdftranslate.termbase import Glossary, Memory, lang_key
 
 
 class GlossaryTests(unittest.TestCase):
@@ -85,3 +85,26 @@ class MemoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MigrateTest(unittest.TestCase):
+    def test_moves_modelfit_data_once(self):
+        from unittest import mock
+        from pdftranslate import termbase as tb
+        with tempfile.TemporaryDirectory() as d:
+            cfg, data = os.path.join(d, "config"), os.path.join(d, "share")
+            os.makedirs(os.path.join(cfg, "modelfit", "glossary"))
+            os.makedirs(os.path.join(data, "modelfit"))
+            with open(os.path.join(cfg, "modelfit", "glossary", "english-french.csv"), "w") as f:
+                f.write("ashing,calcination\n")
+            with open(os.path.join(data, "modelfit", "memory.sqlite"), "w") as f:
+                f.write("x")
+            with mock.patch.multiple(tb, CONFIG=os.path.join(cfg, "pdftranslate"),
+                                     OLD_CONFIG=os.path.join(cfg, "modelfit"),
+                                     DATA=os.path.join(data, "pdftranslate"),
+                                     OLD_DATA=os.path.join(data, "modelfit")):
+                self.assertEqual(len(tb.migrate_old_data()), 2)
+                self.assertTrue(os.path.exists(os.path.join(cfg, "pdftranslate", "glossary",
+                                                            "english-french.csv")))
+                self.assertTrue(os.path.exists(os.path.join(data, "pdftranslate", "memory.sqlite")))
+                self.assertEqual(tb.migrate_old_data(), [])   # nothing left to move
