@@ -25,7 +25,7 @@ pipx install .
 ## Quick start
 
 **With a local model** (any OpenAI-compatible server on port 8080). The easiest way to
-start one that fits your machine is [Dofit](https://github.com/revolte/ai-modules):
+start one that fits your machine is [Dofit](https://github.com/revolte/dofit):
 
 ```bash
 dofit run ~/llm-models/Qwen3.6-35B-A3B-MTP-UD-IQ4_NL.gguf     # or: llama-server -m MODEL.gguf --port 8080
