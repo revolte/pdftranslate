@@ -94,6 +94,11 @@ location / {
 }
 ```
 
+To try it with colleagues before renting a server (Linux), install the app in `.venv` with
+`pip install ".[web]"` and [cloudflared](https://github.com/cloudflare/cloudflared/releases), then run
+`deploy/trial.sh`. It shares the app from your PC at a temporary address until you press Ctrl+C.
+Pages and files pass through Cloudflare.
+
 Without Docker, on your own computer: `pip install ".[web]"`, set `PDFTRANSLATE_PASSWORD` and
 `GEMINI_API_KEY`, then `pdftranslate web`. All settings are listed in `pdftranslate/web.py`.
 
