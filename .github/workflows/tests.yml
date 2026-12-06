@@ -22,8 +22,8 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.14"]
         include:
-          - os: ubuntu-latest
-            python: "3.9"   # the oldest version pyproject.toml allows
+          - os: ubuntu-24.04   # ubuntu-latest has no Python 3.9 any more
+            python: "3.9"      # the oldest version pyproject.toml allows
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
