@@ -186,6 +186,15 @@ class Web(unittest.TestCase):
         self.assertIn("PDF", job["message"])
         self.assertNotIn("Traceback", job["message"])
 
+    def test_crash_gives_a_clear_message(self):
+        self.login()
+        self.upload(pdf("Hello"))
+        code = "import sys; print('Traceback (most recent call last):'); [print('line', i) for i in range(99)]; sys.exit(1)"
+        real = web.subprocess.Popen
+        with mock.patch.object(web.subprocess, "Popen", lambda argv, **kw: real([argv[0], "-c", code], **kw)):
+            self.run_next()
+        self.assertIn("could not be handled", self.jobs.all()[0]["message"])
+
     def test_languages_and_ids_are_checked(self):
         self.login()
         self.assertEqual(self.upload(pdf("Hello"), to="../../x").status_code, 400)

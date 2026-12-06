@@ -180,13 +180,14 @@ class Jobs:
             self.running = (jid, proc)
         timer = threading.Timer(JOB_TIMEOUT, proc.kill)
         timer.start()
-        lines = []
+        lines, crash = [], False
         try:
             for line in proc.stdout:
                 line = hide_keys(line.strip())
                 if not line:
                     continue
-                lines = (lines + [line])[-30:]
+                lines = (lines + [line])[-60:]
+                crash = crash or line.startswith("Traceback")
                 m = re.match(r"translated (\d+)%", line)
                 if m:
                     self.update(jid, progress=min(99, int(m.group(1))), message="")
@@ -202,10 +203,9 @@ class Jobs:
             self.update(jid, status="done", progress=100, message="")
             return
         print(f"job {jid} failed:\n  " + "\n  ".join(lines), file=sys.stderr, flush=True)
-        crash = any(ln.startswith("Traceback") for ln in lines)
         self.update(jid, status="failed", message=(
             "This took too long and was stopped." if timed_out else
-            "This PDF could not be translated." if crash or not lines else
+            "Something in this PDF could not be handled. The details are in the server's log." if crash or not lines else
             next((ln for ln in lines if ln.startswith("stopped:")), lines[-1])[:400]))
 
     def clean(self):

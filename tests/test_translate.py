@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from pdftranslate import translate as tr
 
@@ -358,6 +359,28 @@ class Layout(unittest.TestCase):
         paras = self._texts(page)
         spans = self._rewrite(page, {paras[0]: "CERTIFICATION UNI EN ISO 9001 VERSION 2008"})
         self.assertTrue(all(100 <= b[0] and b[2] <= 190 for _, _, b in spans), spans)
+
+    def test_embedded_font_that_cannot_be_written_is_replaced(self):
+        pymupdf = tr.pymupdf
+        doc = pymupdf.open()
+        page = doc.new_page()
+        buf = pymupdf.Font("helv").buffer
+        page.insert_font(fontname="F9", fontbuffer=buf)
+        page.insert_text((72, 100), "Hello", fontname="F9", fontsize=12)
+        self.assertTrue(tr.can_write(buf, "cff", pymupdf.Font(fontbuffer=buf)))
+        fonts = tr.Fonts(doc, rtl=False)
+        real = pymupdf.Page.insert_htmlbox
+
+        def refuse(self, *a, css=None, **kw):
+            if "probe" in css or "emb" in css:
+                raise RuntimeError("substitute font creation is not implemented yet")
+            return real(self, *a, css=css, **kw)
+        with mock.patch.object(pymupdf.Page, "insert_htmlbox", refuse):
+            fonts.load_page(page)
+            paras = tr.paragraphs(page)
+            paras[0].translation = "Bonjour"
+            tr.rewrite_page(page, paras, fonts)
+        self.assertIn("Bonjour", page.get_text())
 
     def test_symbol_font_glyphs_are_bullets(self):
         self.assertTrue(tr.is_bullet(""))      # Wingdings check mark (PowerPoint lists)

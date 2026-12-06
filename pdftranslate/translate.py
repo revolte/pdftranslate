@@ -594,6 +594,21 @@ def batches(texts, limit):
 
 # ----------------------------------------------------------------- fonts --
 
+def can_write(buf, ext, font):
+    """False for an embedded font that MuPDF can show but refuses to write new text with
+    (its maker marked it "do not embed", for example): found out here, not halfway through a page."""
+    char = next((chr(c) for c in font.valid_codepoints() if chr(c).isalnum()), None)
+    if char is None:
+        return False
+    try:
+        pymupdf.open().new_page().insert_htmlbox(
+            (10, 10, 200, 100), f"<p>{char}</p>", archive=pymupdf.Archive(buf, f"probe.{ext}"),
+            css=f"@font-face {{font-family: probe; src: url(probe.{ext});}} p {{font-family: probe;}}")
+        return True
+    except Exception:
+        return False
+
+
 class Fonts:
     """Pick the font that draws a translation: the PDF's own font when it holds
     every character needed, else the closest system font."""
@@ -621,6 +636,8 @@ class Fonts:
                 font = pymupdf.Font(fontbuffer=buf) if buf else None
             except Exception:
                 font = None
+            if font and not can_write(buf, ext, font):
+                font = None              # a similar font is used instead
             self.embedded[key] = (f"emb{xref}", f"emb{xref}.{ext}", buf, font) if font else None
 
     def _system(self, fontname, bold, italic):
