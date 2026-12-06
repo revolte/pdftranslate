@@ -1,0 +1,35 @@
+name: Tests
+
+on:
+  push:
+  workflow_dispatch:      # "Run workflow" button on the Actions page
+
+permissions:
+  contents: read
+
+concurrency:              # a newer push to the same branch replaces a running test
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false    # show the result of every system, even when one fails
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.14"]
+        include:
+          - os: ubuntu-latest
+            python: "3.9"   # the oldest version pyproject.toml allows
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install .
+      - run: pdftranslate --version
+      - run: python -c "import pymupdf"   # without it the layout tests are skipped
+      - run: python -m unittest discover -s tests -t . -v
