@@ -338,6 +338,27 @@ class Layout(unittest.TestCase):
         self.assertEqual(tr.respace_all("MERCURE", "MERCURY"), "M E R C U R E")
         self.assertEqual(tr.respace_all("DU MERCURE", "MERCURY"), "DU MERCURE")
 
+    def test_product_card_text_is_one_item(self):
+        page = tr.pymupdf.open().new_page()
+        for i, lines in enumerate((("High Performance", "Microwave Digestion", "System"),
+                                   ("Compact", "Microwave Oven"), ("Cleaning System",))):
+            x = 54 + 140 * i
+            page.draw_line((x, 100), (x + 110, 100), width=0.5)
+            for k, t in enumerate(lines):
+                page.insert_text((x, 114 + 13 * k), t, fontsize=11)
+        texts = self._texts(page)
+        self.assertIn("High Performance Microwave Digestion System", texts)
+        self.assertIn("Compact", texts)            # "Microwave" would have fitted: a new item
+
+    def test_centred_text_stays_inside_its_frame(self):
+        page = tr.pymupdf.open().new_page()
+        page.draw_rect((100, 100, 190, 130), width=0.5)
+        self._centred(page, "UNI EN ISO 9001", 145, 112, 8)
+        self._centred(page, "CERTIFIED", 145, 123, 8)
+        paras = self._texts(page)
+        spans = self._rewrite(page, {paras[0]: "CERTIFICATION UNI EN ISO 9001 VERSION 2008"})
+        self.assertTrue(all(100 <= b[0] and b[2] <= 190 for _, _, b in spans), spans)
+
     def test_symbol_font_glyphs_are_bullets(self):
         self.assertTrue(tr.is_bullet(""))      # Wingdings check mark (PowerPoint lists)
         self.assertTrue(tr.is_bullet("•"))

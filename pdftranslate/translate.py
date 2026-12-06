@@ -107,7 +107,7 @@ class Para:
     def align(self):
         if self.frame:
             return "center"
-        if len(self.lines) < 2:
+        if len(self.lines) < 2 or "_card" in self.lines[0]:
             return "left"
         x0 = [text_x0(self.lines[0])] + [ln["bbox"][0] for ln in self.lines[1:]]
         x1 = [ln["bbox"][2] for ln in self.lines[:-1]]  # last line is short
@@ -216,6 +216,7 @@ def paragraphs(page):
 
     skip_leading_spaces(page, all_lines)
     mark_justified(all_lines)
+    mark_cards(all_lines, rules)
 
     def col_right(line):
         """Right edge of the text column `line` belongs to (lines sharing its left edge)."""
@@ -295,6 +296,21 @@ def mark_justified(lines):
         if full >= 3 and full >= 0.6 * len(c) and wide:
             for ln in c:
                 ln["_right"] = right
+
+
+def mark_cards(lines, rules):
+    """Product cards: three or more equal rules side by side, each with a short text right
+    below. The rule shows how wide the text's column is (`_card`: its right edge)."""
+    for r in rules:
+        row = [q for q in rules if abs(q[1] - r[1]) < 2 and abs((q[2] - q[0]) - (r[2] - r[0])) < 2]
+        if len(row) < 3:
+            continue
+        bottom = r[3]
+        for ln in sorted(lines, key=lambda ln: ln["bbox"][1]):
+            x0, y0, x1, y1 = ln["bbox"]
+            if abs(x0 - r[0]) < 2 and x1 <= r[2] + 2 and -0.3 < (y0 - bottom) / (y1 - y0) < 0.6:
+                ln["_card"] = r[2]
+                bottom = y1
 
 
 def join_split_lines(blocks):
@@ -397,6 +413,9 @@ def continues(prev, line, col_right):
     room = col_right - prev["bbox"][2]
     word = b.split()[0]
     word_w = (line["bbox"][2] - line["bbox"][0]) * len(word) / max(len(b), 1)
+    if "_card" in prev and prev["_card"] == line.get("_card") \
+            and word_w > prev["_card"] - prev["bbox"][2] - size * 0.8:
+        return True           # in a product card, and the word would hardly have fitted
     if b[0].islower():
         # A wrapped line breaks only where the next word did not fit. After a line that
         # had room, a lowercase line is a new item when it repeats the first word (a list:
@@ -823,10 +842,9 @@ def panel_bottom(rect, panels, page):
     return page.rect.y1 - 15
 
 
-def room_right(rect, obstacles, drawings, limit):
-    """How far a box can grow to the right, up to `limit`, before it reaches text, a
-    picture, or the edge of a drawn shape (a table's vertical line, a coloured panel)."""
-    edges = [o[0] for o in obstacles if min(o[3], rect.y1) - max(o[1], rect.y0) > 1]
+def drawn_edges(rect, drawings):
+    """x of every vertical edge drawn beside rect: a table's line, a panel, a frame."""
+    edges = []
     for d in drawings:
         for item in d["items"]:
             if item[0] == "l":
@@ -838,6 +856,14 @@ def room_right(rect, obstacles, drawings, limit):
                 box = tuple(d["rect"])
             if min(box[3], rect.y1) - max(box[1], rect.y0) > 2:
                 edges += [box[0], box[2]]
+    return edges
+
+
+def room_right(rect, obstacles, drawings, limit):
+    """How far a box can grow to the right, up to `limit`, before it reaches text, a
+    picture, or the edge of a drawn shape."""
+    edges = [o[0] for o in obstacles if min(o[3], rect.y1) - max(o[1], rect.y0) > 1]
+    edges += drawn_edges(rect, drawings)
     return max(rect.x1, min([limit] + [x - 2 for x in edges if x >= rect.x1 - 0.5]))
 
 
@@ -919,6 +945,8 @@ def rewrite_page(page, paras, fonts):
             flow = css + " p {text-align:" + ("justify" if "_right" in p.lines[0] else "left") + ";}"
             if insert_flow(page, boxes, html, flow, fonts.archive, s["size"]):
                 continue
+        if len(p.lines) > 1 and align == "left" and "_card" in p.lines[0]:
+            r.x1 = max(r.x1, p.lines[0]["_card"])
         if len(p.lines) > 1 and p.line_height < 1.15 and any(
                 c.isupper() and unicodedata.decomposition(c) for c in p.translation):
             # Tight lines: the accent of a capital in the first line would stick out of
@@ -946,6 +974,9 @@ def rewrite_page(page, paras, fonts):
             for o in others + pictures:
                 if min(o[3], r.y1) - max(o[1], r.y0) > 1 and not _overlaps_x(o, r):
                     half = min(half, abs((o[0] if o[0] >= r.x1 else o[2]) - mid) - 2)
+            for x in drawn_edges(r, drawings):           # e.g. the frame around a label
+                if x <= r.x0 + 0.5 or x >= r.x1 - 0.5:
+                    half = min(half, abs(x - mid) - 2)
             half = min(half, mid - page.rect.x0 - 10, page.rect.x1 - 10 - mid)
             if half > r.width / 2:
                 r.x0, r.x1 = mid - half, mid + half
@@ -1034,14 +1065,6 @@ def main(argv=None):
     if pymupdf is None:
         print("pdftranslate needs PyMuPDF:  pip install pymupdf", file=sys.stderr)
         return 1
-    if a.provider == "local" and not local_ok(a.server):
-        print(f"No model server at {a.server}. Start one first, for example:\n"
-              f"  dofit run <model>             (https://github.com/revolte/dofit)\n"
-              f"  or llama-server -m <model.gguf> --port 8080\n"
-              f"  or pass --server http://127.0.0.1:11434 --model <ollama model>\n"
-              f"  or translate online with a free key: --provider gemini | openrouter",
-              file=sys.stderr)
-        return 1
     try:
         a.backend = make_backend(a.provider, a.server, a.model)
     except ProviderError as e:
@@ -1098,6 +1121,15 @@ def main(argv=None):
     todo = [t for t in todo if t not in cache]
     if memory:
         print(f"translation memory: {reused} texts reused, {len(todo)} to translate")
+    # corrections can be applied without the model: everything is in the memory already
+    if todo and a.provider == "local" and not local_ok(a.server):
+        print(f"No model server at {a.server}. Start one first, for example:\n"
+              f"  dofit run <model>             (https://github.com/revolte/dofit)\n"
+              f"  or llama-server -m <model.gguf> --port 8080\n"
+              f"  or pass --server http://127.0.0.1:11434 --model <ollama model>\n"
+              f"  or translate online with a free key: --provider gemini | openrouter",
+              file=sys.stderr)
+        return 1
     review = []                          # (text, missing glossary terms) for the person to check
 
     # 2. translate in batches that may span pages, `--parallel` requests at a time

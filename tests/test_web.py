@@ -1,8 +1,12 @@
+import http.client
 import io
 import json
 import os
 import re
 import shutil
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -99,6 +103,36 @@ class Web(unittest.TestCase):
             self.assertEqual(self.c.post("/login", data={"password": "x"}, headers=HERE).status_code, 401)
         self.assertEqual(self.c.post("/login", data={"password": PASSWORD}, headers=HERE).status_code, 429)
 
+    def test_login_limit_is_per_visitor_behind_a_proxy(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        env = dict(os.environ, PDFTRANSLATE_HTTPS="1")
+        proc = subprocess.Popen([sys.executable, "-m", "pdftranslate", "web", "--port", str(port)], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+
+        def login(visitor, password):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                c.request("POST", "/login", "password=" + password.replace(" ", "+"), {
+                    "Content-Type": "application/x-www-form-urlencoded", "Origin": "https://pdf.test",
+                    "X-Forwarded-Host": "pdf.test", "X-Forwarded-Proto": "https", "X-Forwarded-For": visitor})
+                return c.getresponse().status
+            finally:
+                c.close()
+        for _ in range(100):
+            try:
+                login("192.0.2.9", "x")
+                break
+            except OSError:
+                time.sleep(0.2)
+        self.assertEqual({login("192.0.2.1", "x") for _ in range(web.LOGIN_TRIES)}, {401})
+        self.assertEqual(login("192.0.2.1", PASSWORD), 429)
+        self.assertEqual(login("192.0.2.2", PASSWORD), 302)
+
     def test_other_sites_cannot_post(self):
         self.login()
         for h in ({}, {"Origin": "https://evil.example"}, {"Origin": "null"}):
@@ -128,6 +162,18 @@ class Web(unittest.TestCase):
         self.c.post(url + "/delete", headers=HERE)
         self.assertEqual(self.c.get(url).status_code, 404)
         self.assertEqual(os.listdir(self.jobs.root), [])
+
+    def test_known_texts_need_no_model(self):
+        src, out = os.path.join(self.dir, "x.pdf"), os.path.join(self.dir, "y.pdf")
+        with open(src, "wb") as f:
+            f.write(pdf("Hello world"))
+        argv = [src, "--from=English", "--to=French", "--output=" + out, "--server=http://127.0.0.1:9"]
+        self.assertEqual(tr.main(argv), 1)
+        m = termbase.Memory()
+        m.put("English", "French", "Hello world", "Bonjour", checked=True)
+        m.db.close()
+        self.assertEqual(tr.main(argv), 0)
+        self.assertIn("Bonjour", tr.pymupdf.open(out)[0].get_text())
 
     def test_bad_files_fail_with_a_message(self):
         self.login()
@@ -162,6 +208,20 @@ class Web(unittest.TestCase):
         self.jobs.update(old["id"], created=time.time() - 25 * 3600, status="done")
         self.jobs.clean()
         self.assertEqual([j["id"] for j in self.jobs.all()], [new["id"]])
+
+    def test_model_service_runs_only_while_needed(self):
+        calls, up = [], iter([False, False, True])
+        m = web.ModelService("model.service", "http://x")
+        with mock.patch.object(m, "_systemctl", calls.append), mock.patch.object(web.time, "sleep"), \
+                mock.patch.object(web, "local_ok", lambda s: next(up)):
+            self.assertTrue(m.ensure())
+            m.idle()
+            m.idle()
+        self.assertEqual(calls, ["start", "stop"])
+        with mock.patch.object(m, "_systemctl", calls.append), mock.patch.object(web, "local_ok", lambda s: True):
+            m.ensure()                             # started by somebody else: left alone
+            m.idle()
+        self.assertEqual(calls, ["start", "stop"])
 
     def test_keys_are_hidden_and_settings_checked(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "SECRETKEY"}):

@@ -10,6 +10,8 @@ memory. The API key stays on the server. Settings (environment variables):
     GEMINI_API_KEY / OPENROUTER_API_KEY
     PDFTRANSLATE_MODEL       model name (default: chosen automatically)
     PDFTRANSLATE_SERVER      address of the model server, for the provider "local"
+    PDFTRANSLATE_MODEL_SERVICE   systemd user service that runs the local model: started
+                             when a document arrives, stopped after 10 idle minutes
     PDFTRANSLATE_HTTPS=1     the site is served over HTTPS by a proxy in front of it
     PDFTRANSLATE_KEEP_HOURS  documents are deleted after this time (default 24)
     PDFTRANSLATE_MAX_MB, PDFTRANSLATE_MAX_PAGES    upload limits (default 50 and 60)
@@ -34,7 +36,7 @@ from flask import (Flask, abort, flash, jsonify, redirect, render_template, requ
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from . import termbase
-from .providers import PROVIDERS
+from .providers import PROVIDERS, local_ok
 
 LANGUAGES = {"Arabic": "AR", "Chinese": "ZH", "Dutch": "NL", "English": "EN", "French": "FR",
              "German": "DE", "Greek": "EL", "Italian": "IT", "Japanese": "JA", "Polish": "PL",
@@ -43,6 +45,36 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 JOB_TIMEOUT = 3600
 LOGIN_WINDOW, LOGIN_TRIES = 900, 10      # wrong passwords per address in 15 minutes
 MAX_WAITING = 20
+MODEL_IDLE, MODEL_START = 600, 240       # seconds
+
+
+class ModelService:
+    """Runs the local model only while there is work, to leave the GPU free. A model that
+    somebody else started is used, but never stopped."""
+
+    def __init__(self, unit, server):
+        self.unit, self.server = unit, server
+        self.started = bool(unit)        # it may still run from before a restart of the web app
+
+    def _systemctl(self, verb):
+        subprocess.run(["systemctl", "--user", verb, self.unit], check=True, timeout=120)
+
+    def ensure(self):
+        if not self.unit or local_ok(self.server):
+            return True
+        self.started = True
+        self._systemctl("start")
+        end = time.time() + MODEL_START
+        while time.time() < end:
+            if local_ok(self.server):
+                return True
+            time.sleep(2)
+        return False
+
+    def idle(self):
+        if self.started:
+            self.started = False
+            self._systemctl("stop")
 
 
 class Jobs:
@@ -55,6 +87,7 @@ class Jobs:
         self.lock = threading.RLock()
         self.queue = queue.Queue()
         self.running = None              # (job id, process)
+        self.model = ModelService(None, None)
 
     def start(self):
         for job in reversed(self.all()):           # interrupted by a restart: do them again
@@ -113,9 +146,23 @@ class Jobs:
 
     def _work(self):
         while True:
-            jid = self.queue.get()
             try:
-                self._run(jid)
+                jid = self.queue.get(timeout=MODEL_IDLE)
+            except queue.Empty:
+                try:
+                    self.model.idle()
+                except (OSError, subprocess.SubprocessError) as e:
+                    print(f"stopping the model: {e}", file=sys.stderr, flush=True)
+                continue
+            try:
+                if self.get(jid) is None:
+                    continue
+                self.update(jid, message="Starting the model.")
+                if self.model.ensure():
+                    self.update(jid, message="")
+                    self._run(jid)
+                else:
+                    self.update(jid, status="failed", message="The model did not start.")
             except Exception as e:       # keep the thread alive for the next document
                 print(f"job {jid}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
                 self.update(jid, status="failed", message="Something went wrong on the server.")
@@ -227,6 +274,9 @@ def create_app(data=None, start=True):
     if https:                            # exactly one proxy (Caddy, nginx) in front
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     jobs = app.jobs = Jobs(os.path.join(data, "jobs"), float(os.environ.get("PDFTRANSLATE_KEEP_HOURS", "24")))
+    if provider == "local":
+        jobs.model = ModelService(os.environ.get("PDFTRANSLATE_MODEL_SERVICE"),
+                                  os.environ.get("PDFTRANSLATE_SERVER", "http://127.0.0.1:8080"))
     # in the cookie: changes with the password, which logs everybody out
     token = hmac.new(app.secret_key, password.encode(), hashlib.sha256).hexdigest()
     failures, failures_lock = {}, threading.Lock()
@@ -427,5 +477,7 @@ def main(argv=None):
     app = create_app()
     print(f"pdftranslate web: http://{a.host}:{a.port}", flush=True)
     serve(app, host=a.host, port=a.port, threads=8,
+          # behind a proxy, ProxyFix needs its headers (the visitor's address, for the login limit)
+          clear_untrusted_proxy_headers=os.environ.get("PDFTRANSLATE_HTTPS") != "1",
           max_request_body_size=app.config["MAX_CONTENT_LENGTH"] + 1024 * 1024)
     return 0
