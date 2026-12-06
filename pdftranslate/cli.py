@@ -3,6 +3,7 @@
 Usage:
   pdftranslate FILE.pdf --to French [options]   # translate (see --help)
   pdftranslate memory stats|export|import       # look at and correct the translation memory
+  pdftranslate web                              # web app for a small team (see README)
 """
 import sys
 
@@ -31,6 +32,13 @@ def main(argv=None):
         print(f"moved from modelfit's folder: {path}")
     if argv[:1] == ["memory"]:
         return termbase.main(argv[1:])
+    if argv[:1] == ["web"]:
+        try:
+            from . import web
+        except ImportError as e:
+            print(f"The web app needs more packages ({e.name}):  pip install \".[web]\"", file=sys.stderr)
+            return 1
+        return web.main(argv[1:])
     if argv[:1] == ["translate"]:   # `pdftranslate translate FILE` also works
         argv = argv[1:]
     return translate.main(argv)

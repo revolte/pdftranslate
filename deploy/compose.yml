@@ -1,0 +1,30 @@
+# The web app on your own server. See "Web app" in the README.
+#   cp env.example .env     then fill it in
+#   docker compose up -d --build                     a web server already runs here: point it to 127.0.0.1:8000
+#   docker compose --profile https up -d --build     nothing uses ports 80 and 443 yet: Caddy does HTTPS
+services:
+  app:
+    build: ..
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PDFTRANSLATE_HTTPS: "1"
+    ports:
+      - "127.0.0.1:8000:8000"       # never open this port to the internet: no HTTPS
+    volumes:
+      - data:/data
+    mem_limit: 2g
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+  caddy:
+    image: caddy:2
+    profiles: [https]
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to app:8000
+    ports: ["80:80", "443:443"]
+    volumes:
+      - caddy:/data
+volumes:
+  data:
+  caddy:

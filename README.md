@@ -61,6 +61,42 @@ Useful options (`pdftranslate --help` lists them all):
 Translations are also cached in `OUT.pdf.cache.json`, so an interrupted run resumes.
 Scanned PDFs (no text layer) are left as they are.
 
+## Web app
+
+A website for a small team: upload a PDF, compare the pages, correct texts, download the
+result. Everyone with the password shares the documents, the glossary and the translation
+memory. The API key stays on the server. Documents are deleted after 24 hours.
+
+With an online service, the text of every document is sent to it, and free plans may use it
+to improve their models: do not upload confidential documents.
+
+On a server with Docker and a domain name that points to it:
+
+```bash
+git clone https://github.com/revolte/pdftranslate.git
+cd pdftranslate/deploy
+cp env.example .env && chmod 600 .env        # then fill in the password, the key and the domain
+docker compose --profile https up -d --build
+```
+
+This also starts [Caddy](https://caddyserver.com), which gets the HTTPS certificate. If a web
+server already uses ports 80 and 443, leave out `--profile https` and let it forward an HTTPS
+site to `127.0.0.1:8000`. For nginx:
+
+```nginx
+client_max_body_size 55m;
+location / {
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Without Docker, on your own computer: `pip install ".[web]"`, set `PDFTRANSLATE_PASSWORD` and
+`GEMINI_API_KEY`, then `pdftranslate web`. All settings are listed in `pdftranslate/web.py`.
+
 ## Glossary and translation memory
 
 **Glossary.** A CSV file of terms that must always be translated the same way. For

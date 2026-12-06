@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Glossary{% endblock %}
+{% block body %}
+<form class="card" method="get">
+  <h1>Glossary</h1>
+  <p>Terms that must always be translated the same way.</p>
+  <div class="row">
+    <label>From <select name="src">{% for l in languages %}<option{% if l == src %} selected{% endif %}>{{ l }}</option>{% endfor %}</select></label>
+    <label>To <select name="to">{% for l in languages %}<option{% if l == to %} selected{% endif %}>{{ l }}</option>{% endfor %}</select></label>
+    <button class="secondary">Show</button>
+  </div>
+</form>
+<form class="card" method="post">
+  <input type="hidden" name="src" value="{{ src }}"><input type="hidden" name="to" value="{{ to }}">
+  <label>{{ src }} to {{ to }}: one pair per line, separated by a comma
+    <textarea name="text" rows="20" spellcheck="false" placeholder="boat,nacelle">{{ text }}</textarea></label>
+  <button>Save the glossary</button>
+</form>
+{% endblock %}

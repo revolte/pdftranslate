@@ -1,0 +1,33 @@
+:root { --ink:#1d2733; --soft:#5b6876; --line:#d5dce3; --bg:#f4f6f8; --card:#fff; --accent:#1f5f8b; --bad:#a3261d; --warn:#fff4d6; color-scheme:light }
+* { box-sizing:border-box }
+body { margin:0; font:16px/1.5 system-ui,sans-serif; color:var(--ink); background:var(--bg) }
+header { display:flex; flex-wrap:wrap; gap:.5rem 2rem; justify-content:space-between; align-items:center; padding:.8rem 1.2rem; background:var(--card); border-bottom:1px solid var(--line) }
+.brand { font-weight:650; color:inherit; text-decoration:none }
+nav { display:flex; gap:1.2rem; align-items:center }
+a { color:var(--accent) }
+main { max-width:1200px; margin:1.5rem auto; padding:0 1.2rem }
+h1 { font-size:1.4rem; margin:0 0 .6rem; overflow-wrap:anywhere } h2 { font-size:1.1rem; margin:1.8rem 0 .5rem }
+.card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:1.2rem; margin:0 0 1.2rem }
+form.card { display:grid; gap:1rem; max-width:720px } form.narrow { max-width:380px; margin:4rem auto }
+form.card p { margin:0 }
+label { display:grid; gap:.3rem; font-weight:550 }
+input,select,textarea { font:inherit; font-weight:400; color:inherit; padding:.5rem; border:1px solid #8a97a5; border-radius:5px; background:#fff; width:100% }
+textarea { resize:vertical }
+.row { display:flex; flex-wrap:wrap; gap:1rem; align-items:end } .row label { flex:1 1 10rem }
+button,.button { font:inherit; font-weight:600; padding:.55rem 1rem; border:1px solid var(--accent); border-radius:5px; background:var(--accent); color:#fff; cursor:pointer; text-decoration:none; justify-self:start }
+.secondary { background:#fff; color:var(--accent) }
+.link { border:0; background:none; color:var(--accent); padding:0; font-weight:400; text-decoration:underline }
+:focus-visible { outline:3px solid #f0a63a; outline-offset:2px }
+.title { display:flex; flex-wrap:wrap; gap:1rem; justify-content:space-between; align-items:start } .actions { display:flex; gap:.6rem }
+.hint,small { color:var(--soft); font-size:.9rem }
+.warning,.notice { background:var(--warn); padding:.7rem .9rem; border-radius:5px }
+.error { color:var(--bad); font-weight:600 }
+.jobs { list-style:none; padding:0; margin:0; background:var(--card); border:1px solid var(--line); border-radius:8px }
+.jobs li { display:grid; grid-template-columns:1fr auto 7rem; gap:1rem; padding:.7rem 1rem } .jobs li+li { border-top:1px solid var(--line) }
+.jobs a { overflow-wrap:anywhere } .failed { color:var(--bad) } .status { text-align:right }
+progress { width:100%; accent-color:var(--accent) }
+figure { margin:0 0 1.5rem; display:grid; grid-template-columns:1fr 1fr; gap:.8rem }
+figure img { width:100%; height:auto; border:1px solid var(--line); background:#fff } figcaption { grid-column:1/-1; color:var(--soft); font-size:.9rem }
+.pair { grid-template-columns:1fr 1fr; gap:1rem; padding:.7rem 0; border-top:1px solid var(--line); font-weight:400 } .pair small { display:block }
+.sticky { position:sticky; bottom:1rem; margin:1rem 0 0 auto; display:block; box-shadow:0 2px 8px #0004 }
+@media (max-width:640px) { .pair { grid-template-columns:1fr } .jobs li { grid-template-columns:1fr auto } .jobs li span:nth-child(2) { display:none } }

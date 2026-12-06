@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block body %}
+<form class="card" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data">
+  <h1>Translate a PDF</h1>
+  <label>PDF file <input type="file" name="pdf" accept="application/pdf,.pdf" required></label>
+  <div class="row">
+    <label>From
+      <select name="src">
+        <option value="">Detect</option>
+        {% for l in languages %}<option{% if l == last.get('src', 'English') %} selected{% endif %}>{{ l }}</option>{% endfor %}
+      </select></label>
+    <label>To
+      <select name="to">
+        {% for l in languages %}<option{% if l == last.get('to', 'French') %} selected{% endif %}>{{ l }}</option>{% endfor %}
+      </select></label>
+  </div>
+  <label>What is it about? (optional, helps with technical terms)
+    <input name="context" maxlength="300" placeholder="Brochure for a laboratory instrument"></label>
+  {% if service %}
+  <p class="warning">The text is sent to {{ service }}, and free plans may use it to improve their models.
+    Do not upload contracts or other confidential documents.</p>
+  {% endif %}
+  <button>Translate</button>
+</form>
+<section>
+  <h2>Documents</h2>
+  {% if jobs %}
+  <ul class="jobs">
+    {% for j in jobs %}
+    <li><a href="{{ url_for('show', jid=j.id) }}">{{ j.name }}</a>
+      <span>{{ j.src or 'Detected' }} → {{ j.to }}</span>
+      <span class="status {{ j.status }}">{{ {'waiting': 'Waiting', 'running': 'Translating', 'done': 'Ready', 'failed': 'Failed'}[j.status] }}</span></li>
+    {% endfor %}
+  </ul>
+  {% else %}<p>No documents yet.</p>{% endif %}
+  <p class="hint">Everyone with the password sees this list. Documents are deleted after {{ '%g' % keep_hours }} hours.</p>
+</section>
+{% endblock %}

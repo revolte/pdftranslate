@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}{{ job.name }}{% endblock %}
+{% block body %}
+<div class="title">
+  <h1>{{ job.name }}</h1>
+  <div class="actions">
+    {% if job.status == 'done' %}<a class="button" href="{{ url_for('download', jid=job.id) }}">Download the PDF</a>{% endif %}
+    {% if job.status == 'failed' %}<form method="post" action="{{ url_for('retry', jid=job.id) }}"><button>Try again</button></form>{% endif %}
+    <form method="post" action="{{ url_for('delete', jid=job.id) }}" data-confirm="Delete this document from the server?"><button class="secondary">Delete</button></form>
+  </div>
+</div>
+{% if job.status in ('waiting', 'running') %}
+<div class="card" id="progress" data-status="{{ url_for('status', jid=job.id) }}">
+  <p id="state" role="status">{{ 'Waiting for its turn' if job.status == 'waiting' else 'Translating' }}</p>
+  <progress max="100" value="{{ job.progress }}"></progress>
+  <p class="hint">You can close this page and come back later.</p>
+</div>
+{% elif job.status == 'failed' %}
+<p class="error" role="alert">{{ job.message }}</p>
+<p>Texts that were already translated are kept, so trying again continues from there.</p>
+{% else %}
+<p>Read the translation before you send it to anyone. To correct a text, change it below the pages and save.</p>
+{% for w, h in pages %}{% set n = loop.index %}
+<figure>
+  {% for side, what in (('a', 'Original'), ('b', 'Translation')) %}
+  <img{% if n > 1 %} loading="lazy"{% endif %} width="{{ w }}" height="{{ h }}" src="{{ url_for('preview', jid=job.id, side=side, n=n) }}" alt="{{ what }}, page {{ n }}">
+  {% endfor %}
+  <figcaption>Page {{ n }}: original and translation</figcaption>
+</figure>
+{% endfor %}
+{% if texts %}
+<form method="post" action="{{ url_for('correct', jid=job.id) }}" id="texts">
+  <h2>Correct the texts</h2>
+  <p class="hint">Corrections are used again in all later documents.</p>
+  {% for t in texts %}
+  <label class="pair"><span><small>Page {{ t.page }}</small> {{ t.source }}</span>
+    <textarea name="t{{ loop.index0 }}" dir="auto" rows="{{ [1 + t.translation|length // 60, 12]|min }}">{{ t.translation }}</textarea></label>
+  {% endfor %}
+  <button class="sticky">Save and update the PDF</button>
+</form>
+{% endif %}
+{% endif %}
+{% endblock %}

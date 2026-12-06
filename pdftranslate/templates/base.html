@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}PDF translation{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+<script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="{{ url_for('index') }}">PDF translation</a>
+  {% if logged_in %}
+  <nav>
+    <a href="{{ url_for('index') }}">Documents</a>
+    <a href="{{ url_for('glossary') }}">Glossary</a>
+    <form method="post" action="{{ url_for('logout') }}"><button class="link">Log out</button></form>
+  </nav>
+  {% endif %}
+</header>
+<main>
+{% for m in get_flashed_messages() %}<p class="notice" role="status">{{ m }}</p>{% endfor %}
+{% block body %}{% endblock %}
+</main>
+</body>
+</html>

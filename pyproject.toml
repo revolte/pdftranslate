@@ -21,11 +21,17 @@ classifiers = [
     "Topic :: Text Processing :: Linguistic",
 ]
 
+[project.optional-dependencies]
+web = ["flask>=3.1", "waitress>=3.0"]
+
 [project.scripts]
 pdftranslate = "pdftranslate.cli:main"
 
 [tool.setuptools]
 packages = ["pdftranslate"]
+
+[tool.setuptools.package-data]
+pdftranslate = ["templates/*.html", "static/*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "pdftranslate.__version__" }
