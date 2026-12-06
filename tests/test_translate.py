@@ -46,6 +46,12 @@ class Reflow(unittest.TestCase):
         self.assertTrue(tr.continues(line(40, 288, "commande sans fil grâce à"),
                                      line(40, 120, "Milestone Connect"), 290))
 
+    def test_word_ending_a_sentence_is_not_an_address(self):
+        first = line(50, 275, "The oven heats up to 24 samples at the same")
+        self.assertTrue(tr.continues(first, line(50, 285, "time. Sensors measure the temperature"), 385))
+        self.assertFalse(tr.continues(first, line(50, 130, "www.example.com"), 385))
+        self.assertFalse(tr.continues(first, line(50, 130, "info@example.com"), 385))
+
     def test_sentence_end_breaks(self):
         self.assertFalse(tr.continues(line(40, 288, "Fin de la phrase."),
                                       line(40, 120, "Nouvelle phrase"), 290))
@@ -129,6 +135,24 @@ class Layout(unittest.TestCase):
         spans = self._rewrite(page, {"Key features:": "Caractéristiques principales :"})
         size = [s for t, s, _ in spans if t.startswith("Caract")][0]
         self.assertGreaterEqual(size, 11 * tr.MIN_SCALE - 0.01)   # was shrunk to ~5 pt
+
+    def _heading_over_indented_list(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((320, 100), "Main features", fontsize=11)
+        page.insert_text((340, 115), "Touch screen with stored methods", fontsize=11)
+        return page
+
+    def test_heading_over_indented_list_uses_free_space_on_the_right(self):
+        spans = self._rewrite(self._heading_over_indented_list(),
+                              {"Main features": "Caractéristiques principales"})
+        size = [s for t, s, _ in spans if t.startswith("Caract")][0]
+        self.assertGreaterEqual(size, 11 * tr.MIN_SCALE - 0.01)   # was shrunk to ~7 pt
+
+    def test_heading_does_not_widen_across_a_vertical_line(self):
+        page = self._heading_over_indented_list()
+        page.draw_line((415, 80), (415, 105), width=0.5)
+        spans = self._rewrite(page, {"Main features": "Caractéristiques principales"})
+        self.assertTrue(all(b[2] <= 415 for t, _, b in spans if "Touch" not in t))
 
     def test_blocked_one_line_item_wraps_instead_of_shrinking(self):
         page = tr.pymupdf.open().new_page()

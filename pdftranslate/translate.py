@@ -334,7 +334,7 @@ def continues(prev, line, col_right):
         # "for X" / "for Y") or is an address; otherwise a deliberate break in a title.
         if a[-1] in ",-–/(" or word_w + size * 1.5 > room:
             return True
-        return not (word.lower() == a.split()[0].lower() or re.search(r"[.@/]", word))
+        return not (word.lower() == a.split()[0].lower() or re.search(r"[@/]|\.\w", word))
     cell = prev.get("_free", 0) > size * 4 and not (a.isupper() and b.isupper())  # caps: a heading
     if (b[0].isupper() or b[0].isdigit()) and a[-1] not in ",-–/(" and (room > size * 1.5 or cell):
         return False          # capital after a line that was not full: a new item (or table cell)
@@ -726,6 +726,24 @@ def panel_bottom(rect, panels, page):
     return page.rect.y1 - 15
 
 
+def room_right(rect, obstacles, drawings, limit):
+    """How far a box can grow to the right, up to `limit`, before it reaches text, a
+    picture, or the edge of a drawn shape (a table's vertical line, a coloured panel)."""
+    edges = [o[0] for o in obstacles if min(o[3], rect.y1) - max(o[1], rect.y0) > 1]
+    for d in drawings:
+        for item in d["items"]:
+            if item[0] == "l":
+                a, b = item[1], item[2]
+                box = (min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y))
+            elif item[0] == "re":
+                box = tuple(item[1])
+            else:
+                box = tuple(d["rect"])
+            if min(box[3], rect.y1) - max(box[1], rect.y0) > 2:
+                edges += [box[0], box[2]]
+    return max(rect.x1, min([limit] + [x - 2 for x in edges if x >= rect.x1 - 0.5]))
+
+
 def room_below(rect, others, limit):
     """How far a box can grow downward before it reaches another text line."""
     y = rect.y1 + limit
@@ -747,6 +765,8 @@ def rewrite_page(page, paras, fonts):
     pictures = [i["bbox"] for i in page.get_image_info()]
     rules = page_rules(page)
     panels = backgrounds(page)
+    drawings = page.get_drawings()
+    text_right = max(ln["bbox"][2] for p in paras for ln in p.lines)
     keep = [ln["bbox"] for p in paras if id(p) not in ids for ln in p.lines]
     for p in todo:
         for i, ln in enumerate(p.lines):
@@ -806,6 +826,10 @@ def rewrite_page(page, paras, fonts):
                     tall, html, css=css, archive=fonts.archive, scale_low=MIN_SCALE)[0] >= 0:
                 continue
             css = nowrap
+            if align == "left":
+                # No room to wrap: use the free space on the right, up to the page's
+                # text margin, rather than shrink to an unreadable size.
+                r.x1 = room_right(r, others + pictures, drawings, text_right)
         elif page.insert_htmlbox(r, html, css=css, archive=fonts.archive,
                                  scale_low=MIN_SCALE)[0] >= 0:
             continue
