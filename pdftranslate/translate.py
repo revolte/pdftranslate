@@ -11,11 +11,13 @@ llama-server (for example started by `dofit run`, the default) or Ollama (--serv
 http://127.0.0.1:11434 --model qwen3:8b).
 """
 import argparse
+import io
 import json
 import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -74,13 +76,32 @@ class Para:
         for i, ln in enumerate(self.lines):
             spans = ln["spans"]
             if i == 0:   # drop a leading bullet
-                spans = [sp for sp in spans if sp["bbox"][0] >= text_x0(ln)]
+                spans = [sp for sp in spans if sp["bbox"][0] >= text_x0(ln) or sp["bbox"][2] > text_x0(ln) + 1]
             t = "".join(sp["text"] for sp in spans).strip()
             if out.endswith("-") and t[:1].islower():
                 out = out[:-1] + t
             else:
                 out = (out + " " + t).strip()
         return re.sub(r"\s+", " ", out)
+
+    @property
+    def translatable(self):
+        """Letter-spaced words ("M E R C U R Y") are translated in headings only: small
+        ones are nearly always part of a logo."""
+        return needs_translation(self.text) or (
+            self.span["size"] >= 12 and needs_translation(unspace(self.text)[0]))
+
+    def boxes(self):
+        """The paragraph's lines as one box per left edge: more than one when its first
+        or last lines make room for a title or a picture."""
+        runs = []
+        for ln in self.lines:
+            if runs and abs(runs[-1][0]["bbox"][0] - ln["bbox"][0]) < self.span["size"] * 0.5:
+                runs[-1].append(ln)
+            else:
+                runs.append([ln])
+        return [pymupdf.Rect(min(ln["bbox"][0] for ln in r), r[0]["bbox"][1],
+                             max(ln["bbox"][2] for ln in r), r[-1]["bbox"][3]) for r in runs]
 
     @property
     def align(self):
@@ -193,8 +214,13 @@ def paragraphs(page):
             ln["_bullet"] = any(x0 - 3 * h < m[2] <= x0 + 1 and min(y1, m[3]) - max(y0, m[1]) > h * 0.3
                                 for m in marks)
 
+    skip_leading_spaces(page, all_lines)
+    mark_justified(all_lines)
+
     def col_right(line):
         """Right edge of the text column `line` belongs to (lines sharing its left edge)."""
+        if "_right" in line:
+            return line["_right"]
         x0 = line["bbox"][0]
         return max([x1 for a, x1 in edges if abs(a - x0) < 3] + [line["bbox"][2]])
 
@@ -230,6 +256,45 @@ def paragraphs(page):
         p.group = left_group(p, out)
         p.frame = None if p.group else picture_frame(p, pictures)
     return out
+
+
+def skip_leading_spaces(page, lines):
+    """A heading can start with spaces that leave room for a drawn bar or icon: note
+    where its first word really starts, so the translation starts there too."""
+    words = None
+    for ln in lines:
+        span = next((s for s in ln["spans"] if s["text"].strip()), None)
+        if span is None or not span["text"][0].isspace() or is_bullet(span["text"].strip()):
+            continue
+        words = page.get_text("words") if words is None else words
+        x0, y0, x1, y1 = span["bbox"]
+        starts = [w[0] for w in words if x0 - 0.5 <= w[0] < x1 and y0 - 1 <= (w[1] + w[3]) / 2 <= y1 + 1
+                  and span["text"].split()[0].startswith(w[4][:1])]
+        if starts:
+            ln["_x0"] = min(starts)
+
+
+def mark_justified(lines):
+    """Give every line of a justified paragraph its real right edge (`_right`). Other text
+    on the page that happens to start at the same x says nothing about its width."""
+    chains = []
+    for ln in sorted((ln for ln in lines if line_text(ln)), key=lambda ln: ln["bbox"][1]):
+        size = dominant(ln)["size"]
+        for c in chains:
+            last = c[-1]
+            if (style(dominant(last)) == style(dominant(ln)) and abs(last["bbox"][0] - ln["bbox"][0]) < 3
+                    and -size * 0.3 < ln["bbox"][1] - last["bbox"][3] < size * 0.6):
+                c.append(ln)
+                break
+        else:
+            chains.append([ln])
+    for c in chains:
+        right = max(ln["bbox"][2] for ln in c)
+        full = sum(ln["bbox"][2] > right - 1 for ln in c)
+        wide = right - c[0]["bbox"][0] > 10 * dominant(c[0])["size"]     # not a table column
+        if full >= 3 and full >= 0.6 * len(c) and wide:
+            for ln in c:
+                ln["_right"] = right
 
 
 def join_split_lines(blocks):
@@ -322,8 +387,12 @@ def continues(prev, line, col_right):
     a, b = line_text(prev), line_text(line)
     if not a or not b:
         return False
-    if a[-1] in ".!?;" and not b[0].islower() or is_bullet(b[0]):
+    if is_bullet(b[0]):
         return False
+    if a[-1] in ".!?;" and not b[0].islower():
+        # a sentence that ends exactly at the right edge of a justified paragraph
+        right = prev.get("_right")
+        return right is not None and right == line.get("_right") and prev["bbox"][2] > right - 1
     size = dominant(line)["size"]
     room = col_right - prev["bbox"][2]
     word = b.split()[0]
@@ -342,12 +411,20 @@ def continues(prev, line, col_right):
 
 
 def text_x0(line):
-    """Where the words of a line start, after any bullet."""
+    """Where the words of a line start, after any bullet or leading spaces."""
+    if "_x0" in line:
+        return line["_x0"]
     for s in line["spans"]:
         t = s["text"].strip()
         if t and not is_bullet(t):
             return s["bbox"][0]
     return line["bbox"][0]
+
+
+def text_between(a, b, o):
+    """True when line o runs between line a and line b below it (a title in mixed sizes)."""
+    mid = [(r[1] + r[3]) / 2 for r in (a, o, b)]
+    return mid[0] + 1 < mid[1] < mid[2] - 1 and _overlaps_x(a, o) and _overlaps_x(b, o)
 
 
 def merge_blocks(paras, rules=()):
@@ -362,13 +439,17 @@ def merge_blocks(paras, rules=()):
             for p in reversed(out[-12:]):
                 last = p.lines[-1]["bbox"]
                 gap = q.rect.y0 - last[3]
-                if style(p.span) != style(q.span) or not (-size * 0.3 < gap < size * 0.8):
+                if style(p.span) != style(q.span) or not (-size * 0.3 < gap < size * 0.65):
                     continue
                 if ruled_between(last, q.lines[0]["bbox"], rules):
                     continue
+                if any(text_between(last, q.lines[0]["bbox"], ln["bbox"])
+                       for o in paras if o is not p and o is not q for ln in o.lines):
+                    continue
                 left = abs(q.rect.x0 - text_x0(p.lines[-1])) < size * 0.5
                 centred = abs((q.rect.x0 + q.rect.x1) - (last[0] + last[2])) < size
-                if (left or centred) and continues(p.lines[-1], q.lines[0], max(p.rect.x1, q.rect.x1, p.col_right)):
+                if (left or centred) and continues(
+                        p.lines[-1], q.lines[0], p.lines[-1].get("_right") or max(p.rect.x1, q.rect.x1, p.col_right)):
                     target = p
                     break
         if target:
@@ -397,10 +478,15 @@ def parse_json(text):
 
 def system_prompt(src, dst, context):
     return (
-        f"You are a professional translator. Translate every value of the JSON object "
-        f"from {src} into {dst}. The texts are pieces of one document"
+        f"You are a scientific and technical translator and a native writer of {dst}. Translate "
+        f"every value of the JSON object from {src} into {dst}. The texts are pieces of one document"
         + (f" ({context})" if context else "") +
-        ". Rules: keep product names, model numbers, brand names, trademarks, "
+        ". Translate the ideas, not the words: understand what each text means, then write it as a "
+        f"specialist of the field would write it directly in {dst}. Change the word order, the "
+        "grammar and the sentence structure freely, and replace idioms, slogans and figures of "
+        "speech by what is natural to say; never copy the phrasing of the original. "
+        "Stay exact about the science: keep every fact, number, condition and degree of certainty, "
+        "and add no claim. Rules: keep product names, model numbers, brand names, trademarks, "
         "chemical formulas, numbers and units as written (only adapt the decimal separator to "
         f"{dst} usage); keep bullets and "
         "punctuation marks at the start of a text; use the usual technical terms of the "
@@ -432,13 +518,19 @@ def respace(text, words):
     return text
 
 
+def respace_all(text, word):
+    """Space out the translation of a letter-spaced heading when it is about as long."""
+    text = text.strip()
+    return " ".join(text) if " " not in text and len(text) <= len(word) + 1 else text
+
+
 def translate_batch(texts, args, context, strict=True, glossary=None):
     """texts: list of str -> list of translations (None when the model failed).
     Glossary terms found in the texts are listed in the user message, not the system
     prompt, so the system prompt stays identical and the server can reuse its cache."""
     plain = [unspace(t) for t in texts]
     payload = {str(i + 1): t for i, (t, _) in enumerate(plain)}
-    hint = glossary.hint(texts) if glossary else ""
+    hint = glossary.hint([t for t, _ in plain]) if glossary else ""
     messages = [{"role": "system", "content": system_prompt(args.src, args.to, context)},
                 {"role": "user", "content": hint + json.dumps(payload, ensure_ascii=False)}]
     got = parse_json(args.backend.chat(messages, think=getattr(args, "think", False)))
@@ -450,7 +542,12 @@ def translate_batch(texts, args, context, strict=True, glossary=None):
             ok = isinstance(t, str) and plausible(src, t) and (t.strip() not in others or t.strip() == src)
         else:
             ok = isinstance(t, str) and bool(t.strip())
-        out.append(respace(t, words) if ok else None)   # None -> retried on its own
+        if not ok:
+            out.append(None)                            # retried on its own
+        elif SPACED.fullmatch(texts[i].strip()):
+            out.append(respace_all(t, words[0]))
+        else:
+            out.append(respace(t, words))
     return out
 
 
@@ -754,6 +851,28 @@ def room_below(rect, others, limit):
     return max(rect.y1, y)
 
 
+def insert_flow(page, boxes, html, css, archive, size):
+    """Write html through several boxes, one after the other, shrinking only as needed.
+    Returns False when it does not fit at a readable size."""
+    for scale in (1, 0.95, 0.9, MIN_SCALE, 0.8, 0.75, 0.7):
+        story = pymupdf.Story(html, user_css=css + f" p {{font-size:{size * scale:.2f}px;}}", archive=archive)
+        buf = io.BytesIO()
+        writer = pymupdf.DocumentWriter(buf)
+        dev = writer.begin_page(page.rect)
+        more = 1
+        for box in boxes:
+            more, _ = story.place(box)
+            story.draw(dev)
+            if not more:
+                break
+        writer.end_page()
+        writer.close()
+        if not more:
+            page.show_pdf_page(page.rect, pymupdf.open("pdf", buf.getvalue()), 0)
+            return True
+    return False
+
+
 MIN_SCALE = 0.85   # a one-line item is shrunk at most this much before it may wrap
 
 
@@ -784,11 +903,29 @@ def rewrite_page(page, paras, fonts):
                f" color:{hex_color(s['color'])}; line-height:{p.line_height:.2f};"
                f" font-weight:{'bold' if bold else 'normal'}; font-style:{'italic' if italic else 'normal'};"
                f" text-align:{align};{' direction:rtl;' if fonts.rtl else ''}}}")
-        html = "<p>" + (p.translation.replace("&", "&amp;").replace("<", "&lt;")
+        # French puts a space before these marks: a line must not start with one
+        text = re.sub(r"(?<=\S) (?=[:;!?%»](?:\s|$))", "\u00a0", p.translation)
+        html = "<p>" + (text.replace("&", "&amp;").replace("<", "&lt;")
                         .replace(">", "&gt;").replace("\n", "<br>")) + "</p>"
         r = p.text_rect
         others = [ln["bbox"] for q in paras if q is not p for ln in q.lines]
         r.y1 = room_below(r, others, s["size"] * 0.35)   # room for descenders
+        boxes = p.boxes()
+        if len(boxes) == 2 and not fonts.rtl and any(
+                pymupdf.Rect(o).intersects(r) and not any(b.intersects(o) for b in boxes) for o in others):
+            # The paragraph wraps around a title: fill its boxes, not their outline.
+            boxes[0].y1 = boxes[1].y0
+            boxes[1].y1 = r.y1
+            flow = css + " p {text-align:" + ("justify" if "_right" in p.lines[0] else "left") + ";}"
+            if insert_flow(page, boxes, html, flow, fonts.archive, s["size"]):
+                continue
+        if len(p.lines) > 1 and p.line_height < 1.15 and any(
+                c.isupper() and unicodedata.decomposition(c) for c in p.translation):
+            # Tight lines: the accent of a capital in the first line would stick out of
+            # the box and be cut off, so start the box higher and the text where it was.
+            pad = s["size"] * 0.2
+            r.y0 -= pad
+            css += f" p {{padding-top:{pad:.2f}px;}}"
         one_line = len(p.lines) == 1 and r.height < s["size"] * p.line_height * 1.9
         if len(p.lines) == 1 and align == "left":
             # A longer translation may use the rest of its text column (or table cell),
@@ -800,7 +937,7 @@ def rewrite_page(page, paras, fonts):
             for o in others + pictures:
                 if o[0] >= r.x1 - 0.5 and min(o[3], r.y1) - max(o[1], r.y0) > 1:
                     right = min(right, o[0] - 2)
-            r.x1 = max(r.x1, right)
+            r.x1 = room_right(r, others + pictures, drawings, right)
         elif align == "center":
             # Centred text may widen equally on both sides: across its picture for a
             # caption, a little otherwise; never into other text or pictures.
@@ -842,6 +979,9 @@ def rewrite_page(page, paras, fonts):
             if tall.height > r.height + s["size"] * 0.5 and page.insert_htmlbox(
                     tall, html, css=css, archive=fonts.archive, scale_low=MIN_SCALE)[0] >= 0:
                 continue
+            if align == "left":
+                r = tall
+                r.x1 = room_right(r, others + pictures, drawings, text_right)
         page.insert_htmlbox(r, html, css=css, archive=fonts.archive, scale_low=0)
     return len(todo)
 
@@ -887,7 +1027,8 @@ def main(argv=None):
     ap.add_argument("--no-memory", action="store_true",
                     help="do not use or fill the shared translation memory")
     ap.add_argument("--refresh", action="store_true",
-                    help="translate again even if the memory already has a translation")
+                    help="translate again even if the memory already has a translation "
+                         "(your own corrections are kept)")
     a = ap.parse_args(argv)
 
     if pymupdf is None:
@@ -944,12 +1085,12 @@ def main(argv=None):
         layout[pno] = paras
         col = page.rect.width / 3   # reading order: by column, then top to bottom
         todo += [p.text for p in sorted(paras, key=lambda p: (int(p.rect.x0 // col), p.rect.y0, p.rect.x0))
-                 if needs_translation(p.text)]
+                 if p.translatable]
     todo = list(dict.fromkeys(todo))     # each text once per document
     reused = 0
-    if memory and not a.refresh:
+    if memory:
         for t, (g, ok) in memory.get(a.src, a.to, todo).items():
-            if ok or not glossary.violations(t, g):     # glossary changed since? translate again
+            if ok or not a.refresh and not glossary.violations(t, g):     # glossary changed since? translate again
                 cache[t] = g
                 reused += 1
                 if ok:
@@ -1009,7 +1150,7 @@ def main(argv=None):
     n_done = 0
     for pno, paras in layout.items():
         for p in paras:
-            p.translation = cache.get(p.text)
+            p.translation = cache.get(p.text) if p.translatable else None
         fonts.load_page(doc[pno])
         n_done += rewrite_page(doc[pno], paras, fonts)
     doc.subset_fonts()

@@ -241,6 +241,103 @@ class Layout(unittest.TestCase):
         self.assertTrue(spans)
         self.assertTrue(all(b[3] <= 263 for _, _, b in spans))     # was wrapped below the band
 
+    def test_widened_text_stops_at_a_coloured_panel(self):
+        page = tr.pymupdf.open().new_page()
+        page.draw_rect((230, 60, 500, 160), color=None, fill=(0.4, 0.5, 0.6))
+        page.insert_text((72, 120), "INVESTMENT", fontsize=22)
+        page.insert_text((72, 300), "A long body line that sets how wide the text column is here.", fontsize=14)
+        spans = self._rewrite(page, {"INVESTMENT": "INVESTISSEMENT"})
+        self.assertTrue(all(b[2] <= 230 for t, _, b in spans if t.startswith("INVEST")))
+
+    def test_title_in_mixed_sizes_keeps_its_line_order(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "THE PERFECT", fontsize=43)
+        page.insert_text((72, 126), "TOOL FOR ANY", fontsize=30)
+        page.insert_text((72, 164), "APPLICATION", fontsize=43)
+        self.assertEqual(sorted(self._texts(page)), ["APPLICATION", "THE PERFECT", "TOOL FOR ANY"])
+
+    def _justified(self, page, lines, x0, x1, y, size=11, pitch=16):
+        """Lines stretched to x1 (the last one is not), as in a justified paragraph."""
+        for i, t in enumerate(lines):
+            words = t.split()
+            space = tr.pymupdf.get_text_length(" ", fontsize=size)
+            if i < len(lines) - 1:
+                used = sum(tr.pymupdf.get_text_length(w, fontsize=size) for w in words)
+                space = (x1 - x0 - used) / (len(words) - 1)
+            self._words(page, words, x0, space, y + i * pitch, size)
+
+    def test_justified_paragraph_is_not_split(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 60), "A much wider line elsewhere on the page that starts at the same left edge.",
+                         fontsize=12)
+        lines = ["The analyzer needs no preparation, removing", "the need for reagents and reducing the waste.",
+                 "Its performance was verified by My Green Lab", "ACT Ecolabel, and it handles the data for data",
+                 "import/export too."]
+        self._justified(page, lines, 72, 320, 120)
+        self.assertIn(" ".join(lines), self._texts(page))
+
+    def test_paragraph_around_a_title_does_not_cover_it(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 115), "MILESTONE", fontsize=24)
+        first = ["Established in 1988 with offices in Italy and", "Germany and Japan, we operate worldwide now",
+                 "through a large network of good distributors"]
+        rest = ["of over one hundred exclusive partners, all providing our customers with premium support",
+                "and application help in every country where our instruments are sold and used each day",
+                "by chemists who need the most advanced instrumentation for preparing their samples and",
+                "for analysis."]
+        self._justified(page, first + ["x"], 260, 500, 100)
+        page.add_redact_annot((255, 138, 270, 152))
+        page.apply_redactions()
+        self._justified(page, rest, 72, 500, 148)
+        text = " ".join(first + rest)
+        self.assertIn(text, self._texts(page))
+        spans = self._rewrite(page, {text: text.replace("Established", "Fondée")})
+        title = [tr.pymupdf.Rect(b) for t, _, b in spans if t == "MILESTONE"][0]
+        self.assertTrue(any(t.startswith("Fond") for t, _, _ in spans))
+        self.assertFalse([t for t, _, b in spans if t != "MILESTONE" and title.intersects(b) and b[1] < 130])
+
+    def test_accent_on_first_line_of_a_tight_title_is_not_cut(self):
+        def ink_top(text):
+            page = tr.pymupdf.open().new_page()
+            page.insert_text((72, 100), "LAB PRODUCTIVITY", fontsize=30)
+            page.insert_text((72, 130), "and return on", fontsize=30)
+            for p in (paras := tr.paragraphs(page)):
+                p.translation = text
+            self.assertEqual(len(paras), 1)
+            paras[0].span["size"] = 30
+            fonts = tr.Fonts(page.parent, rtl=False)
+            tr.rewrite_page(page, paras, fonts)
+            pix = page.get_pixmap(dpi=144, colorspace=tr.pymupdf.csGRAY)
+            return next(y for y in range(pix.height) if min(pix.samples[y * pix.stride:(y + 1) * pix.stride]) < 128) / 2
+        self.assertGreater(ink_top("EEE et retour sur") - ink_top("\u00c9\u00c9\u00c9 et retour sur"), 3)
+
+    def test_line_does_not_start_with_a_colon(self):
+        for width in range(20, 34):
+            page = tr.pymupdf.open().new_page()
+            page.insert_text((72, 100), "n" * width, fontsize=11)
+            page.insert_text((72, 114), "n" * (width - 4), fontsize=11)
+            paras = tr.paragraphs(page)
+            for p in paras:
+                p.translation = "Une fonction utile pour tous : le blanc"
+            tr.rewrite_page(page, paras, tr.Fonts(page.parent, rtl=False))
+            self.assertFalse([ln for ln in page.get_text().splitlines() if ln.strip()[:1] == ":"])
+
+    def test_heading_keeps_the_space_for_its_bar(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "   FULL RECOVERY", fontsize=14)
+        spans = self._rewrite(page, {"FULL RECOVERY": "TOTALE"})
+        x0 = [b[0] for t, _, b in spans if "TOTALE" in t][0]
+        self.assertAlmostEqual(x0, 72 + 3 * tr.pymupdf.get_text_length(" ", fontsize=14), delta=1)
+
+    def test_letter_spaced_headings_are_translated_but_not_logos(self):
+        page = tr.pymupdf.open().new_page()
+        page.insert_text((72, 100), "M E R C U R Y", fontsize=30)
+        page.insert_text((72, 200), "H E L P I N G", fontsize=6)
+        self.assertEqual({p.text: p.translatable for p in tr.paragraphs(page)},
+                         {"M E R C U R Y": True, "H E L P I N G": False})
+        self.assertEqual(tr.respace_all("MERCURE", "MERCURY"), "M E R C U R E")
+        self.assertEqual(tr.respace_all("DU MERCURE", "MERCURY"), "DU MERCURE")
+
     def test_symbol_font_glyphs_are_bullets(self):
         self.assertTrue(tr.is_bullet(""))      # Wingdings check mark (PowerPoint lists)
         self.assertTrue(tr.is_bullet("•"))
